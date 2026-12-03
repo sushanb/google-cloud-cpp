@@ -14,17 +14,22 @@
 
 #include "google/cloud/bigtable/internal/data_connection_impl.h"
 #include "google/cloud/bigtable/data_connection.h"
+#include "google/cloud/bigtable/internal/bigtable_metadata_decorator.h"
 #include "google/cloud/bigtable/internal/crc32c.h"
 #include "google/cloud/bigtable/internal/defaults.h"
 #include "google/cloud/bigtable/internal/operation_context.h"
+#include "google/cloud/bigtable/internal/operation_context_factory.h"
 #include "google/cloud/bigtable/internal/query_plan.h"
 #ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
 #include "google/cloud/bigtable/internal/metrics.h"
-#include "google/cloud/bigtable/internal/operation_context_factory.h"
 #include "google/cloud/bigtable/internal/table_schema_metrics.h"
 #include "google/cloud/testing_util/fake_clock.h"
+#if !defined(_WIN32) && !defined(__MACH__)
+#include "google/cloud/testing_util/mock_opentelemetry_metrics.h"
+#endif
 #endif
 #include "google/cloud/bigtable/bound_query.h"
+#include "google/cloud/bigtable/client.h"
 #include "google/cloud/bigtable/instance_resource.h"
 #include "google/cloud/bigtable/options.h"
 #include "google/cloud/bigtable/prepared_query.h"
@@ -37,6 +42,7 @@
 #include "google/cloud/credentials.h"
 #include "google/cloud/grpc_options.h"
 #include "google/cloud/internal/async_streaming_read_rpc_impl.h"
+#include "google/cloud/internal/background_threads_impl.h"
 #include "google/cloud/internal/time_utils.h"
 #include "google/cloud/status_or.h"
 #include "google/cloud/testing_util/fake_completion_queue_impl.h"
@@ -48,7 +54,15 @@
 #include <google/protobuf/text_format.h>
 #include <gmock/gmock.h>
 #include <grpcpp/client_context.h>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <future>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace google {
 namespace cloud {
@@ -455,6 +469,8 @@ class FakeOperationContextFactory : public OperationContextFactory {
   std::shared_ptr<OperationContext::Clock> clock_;
 };
 
+#endif  // GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+
 class MockOperationContextFactory : public OperationContextFactory {
  public:
   MOCK_METHOD(std::shared_ptr<OperationContext>, ReadRow,
@@ -476,8 +492,6 @@ class MockOperationContextFactory : public OperationContextFactory {
   MOCK_METHOD(std::shared_ptr<OperationContext>, ExecuteQuery,
               (std::string const&, std::string const&), (override));
 };
-
-#endif  // GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
 
 class DataConnectionTest : public ::testing::Test {
  protected:
@@ -1482,6 +1496,21 @@ TEST_F(DataConnectionTest, ReadRowsRetryInfoIgnored) {
   EXPECT_THAT(rows, ElementsAre(StatusIs(PermanentError().code())));
 }
 
+TEST_F(DataConnectionTest, ReadRowsNegativeRowsLimit) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ReadRows).Times(0);
+
+  std::shared_ptr<DataConnectionImpl> conn = TestConnection(std::move(mock));
+  internal::OptionsSpan span(CallOptions());
+  bigtable::RowReader reader =
+      conn->ReadRows(kTableName, TestRowSet(), -1, TestFilter());
+  std::vector<StatusOr<bigtable::Row>> rows;
+  for (StatusOr<bigtable::Row> const& row : reader) rows.push_back(row);
+  EXPECT_THAT(
+      rows, ElementsAre(StatusIs(StatusCode::kInvalidArgument,
+                                 HasSubstr("rows_limit cannot be negative"))));
+}
+
 TEST_F(DataConnectionTest, ReadRowEmpty) {
 #ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
   auto mock_metric = std::make_unique<MockMetric>();
@@ -1572,6 +1601,46 @@ TEST_F(DataConnectionTest, ReadRowSuccess) {
   ASSERT_STATUS_OK(resp);
   EXPECT_TRUE(resp->first);
   EXPECT_EQ("row", resp->second.row_key());
+}
+
+TEST_F(DataConnectionTest, ReadRowParserFailureAfterRow) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ReadRows)
+      .WillOnce(
+          [](std::shared_ptr<grpc::ClientContext> const&, Options const&,
+             v2::ReadRowsRequest const& request,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(1, request.rows_limit());
+            EXPECT_THAT(request.rows().row_keys(), ElementsAre("row"));
+
+            auto stream = std::make_unique<MockReadRowsStream>();
+            ::testing::InSequence s;
+            EXPECT_CALL(*stream, Read).WillOnce([](v2::ReadRowsResponse* r) {
+              v2::ReadRowsResponse resp;
+              v2::ReadRowsResponse::CellChunk& c1 = *resp.add_chunks();
+              c1.set_row_key("row");
+              c1.mutable_family_name()->set_value("cf");
+              c1.mutable_qualifier()->set_value("cq");
+              c1.set_commit_row(true);
+              v2::ReadRowsResponse::CellChunk& bad = *resp.add_chunks();
+              bad.set_row_key("a");
+              bad.mutable_family_name()->set_value("cf");
+              bad.mutable_qualifier()->set_value("cq");
+              bad.set_commit_row(true);
+              *r = std::move(resp);
+              return std::nullopt;
+            });
+            EXPECT_CALL(*stream, Cancel);
+            EXPECT_CALL(*stream, Read).WillOnce(Return(Status()));
+            return stream;
+          });
+
+  std::shared_ptr<DataConnectionImpl> conn = TestConnection(std::move(mock));
+  internal::OptionsSpan span(CallOptions());
+  StatusOr<std::pair<bool, bigtable::Row>> resp =
+      conn->ReadRow(kTableName, "row", TestFilter());
+  EXPECT_THAT(resp,
+              StatusIs(StatusCode::kInternal, Not(HasSubstr("more than one"))));
 }
 
 TEST_F(DataConnectionTest, ReadRowFailure) {
@@ -2436,6 +2505,84 @@ TEST_F(DataConnectionTest, SampleRowsRetryInfoIgnored) {
   EXPECT_THAT(samples, StatusIs(StatusCode::kPermissionDenied));
 }
 
+TEST_F(DataConnectionTest, SampleRowsForwardsOptions) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  CustomHeadersOption::Type const custom_headers = {
+      {"x-custom-header", "custom-value"},
+  };
+  auto verify_attempt = [this](grpc::ClientContext& context,
+                               Options const& options,
+                               v2::SampleRowKeysRequest const& request) {
+    EXPECT_EQ(options.get<UserProjectOption>(), "test-user-project");
+    EXPECT_EQ(options.get<AuthorityOption>(), "custom-authority.example.com");
+    EXPECT_EQ(options.get<QuotaUserOption>(), "test-quota-user");
+    EXPECT_EQ(options.get<FieldMaskOption>(), "row_key,offset_bytes");
+    EXPECT_THAT(options.get<CustomHeadersOption>(),
+                ElementsAre(Pair("x-custom-header", "custom-value")));
+    EXPECT_EQ(kAppProfile, request.app_profile_id());
+    EXPECT_EQ(kTableName, request.table_name());
+
+    std::multimap<std::string, std::string> headers =
+        metadata_fixture_.GetMetadata(context);
+    EXPECT_THAT(headers,
+                Contains(Pair("x-goog-user-project", "test-user-project")));
+    EXPECT_THAT(headers,
+                Contains(Pair("x-goog-quota-user", "test-quota-user")));
+    EXPECT_THAT(headers,
+                Contains(Pair("x-goog-fieldmask", "row_key,offset_bytes")));
+    EXPECT_THAT(headers, Contains(Pair("x-custom-header", "custom-value")));
+  };
+
+  EXPECT_CALL(*mock, SampleRowKeys)
+      .WillOnce(
+          [&verify_attempt](
+              std::shared_ptr<grpc::ClientContext> const& context,
+              Options const& options, v2::SampleRowKeysRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            verify_attempt(*context, options, request);
+            auto stream = std::make_unique<MockSampleRowKeysStream>();
+            EXPECT_CALL(*stream, Read).WillOnce(Return(TransientError()));
+            return stream;
+          })
+      .WillOnce(
+          [&verify_attempt](
+              std::shared_ptr<grpc::ClientContext> const& context,
+              Options const& options, v2::SampleRowKeysRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            verify_attempt(*context, options, request);
+            auto stream = std::make_unique<MockSampleRowKeysStream>();
+            EXPECT_CALL(*stream, Read)
+                .WillOnce([](google::bigtable::v2::SampleRowKeysResponse* r) {
+                  *r = MakeSampleRowsResponse("row1", 42);
+                  return std::nullopt;
+                })
+                .WillOnce(Return(Status{}));
+            return stream;
+          });
+
+  MockFunction<void(grpc::ClientContext&)> mock_setup;
+  EXPECT_CALL(mock_setup, Call).Times(2);
+
+  auto decorated = std::make_shared<BigtableMetadata>(
+      std::move(mock), std::multimap<std::string, std::string>{});
+  std::shared_ptr<DataConnectionImpl> conn =
+      TestConnection(std::move(decorated));
+  internal::OptionsSpan span(
+      CallOptionsWithoutClientContextSetup()
+          .set<internal::GrpcSetupOption>(mock_setup.AsStdFunction())
+          .set<UserProjectOption>("test-user-project")
+          .set<AuthorityOption>("custom-authority.example.com")
+          .set<QuotaUserOption>("test-quota-user")
+          .set<FieldMaskOption>("row_key,offset_bytes")
+          .set<CustomHeadersOption>(custom_headers));
+  StatusOr<std::vector<bigtable::RowKeySample>> samples =
+      conn->SampleRows(kTableName);
+  ASSERT_STATUS_OK(samples);
+  RowKeySampleVectors actual(*samples);
+  EXPECT_THAT(actual.offset_bytes, ElementsAre(42));
+  EXPECT_THAT(actual.row_keys, ElementsAre("row1"));
+}
+
 // The `AsyncRowSampler` is tested extensively in `async_row_sampler_test.cc`.
 // In this test, we just verify that the configuration is passed along.
 TEST_F(DataConnectionTest, AsyncSampleRows) {
@@ -2745,6 +2892,152 @@ TEST_F(DataConnectionTest, AsyncReadModifyWriteRowTransientErrorNotRetried) {
   EXPECT_THAT(row, StatusIs(StatusCode::kUnavailable));
 }
 
+TEST_F(DataConnectionTest,
+       ReadModifyWriteRowAppProfileIdOptionOverridesRequest) {
+  auto factory = std::make_unique<MockOperationContextFactory>();
+  EXPECT_CALL(*factory, ReadModifyWriteRow(kTableName, "override-profile"))
+      .WillOnce(Return(std::make_shared<OperationContext>()))
+      .WillOnce(Return(std::make_shared<OperationContext>()));
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ReadModifyWriteRow)
+      .Times(2)
+      .WillRepeatedly([](grpc::ClientContext&, Options const&,
+                         v2::ReadModifyWriteRowRequest const& request,
+                         bigtable_internal::OperationContext&) {
+        EXPECT_EQ("override-profile", request.app_profile_id());
+        EXPECT_EQ(kTableName, request.table_name());
+        EXPECT_EQ("row", request.row_key());
+        return PermanentError();
+      });
+
+  std::shared_ptr<DataConnectionImpl> conn =
+      TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(
+      CallOptions().set<AppProfileIdOption>("override-profile"));
+
+  v2::ReadModifyWriteRowRequest req_with_stale_profile;
+  req_with_stale_profile.set_app_profile_id("stale-profile");
+  req_with_stale_profile.set_table_name(kTableName);
+  req_with_stale_profile.set_row_key("row");
+  EXPECT_THAT(conn->ReadModifyWriteRow(req_with_stale_profile),
+              StatusIs(StatusCode::kPermissionDenied));
+
+  v2::ReadModifyWriteRowRequest req_without_profile;
+  req_without_profile.set_table_name(kTableName);
+  req_without_profile.set_row_key("row");
+  EXPECT_THAT(conn->ReadModifyWriteRow(req_without_profile),
+              StatusIs(StatusCode::kPermissionDenied));
+}
+
+TEST_F(DataConnectionTest,
+       ReadModifyWriteRowPreservesRequestAppProfileIdWhenOptionUnset) {
+  auto factory = std::make_unique<MockOperationContextFactory>();
+  EXPECT_CALL(*factory, ReadModifyWriteRow(kTableName, "proto-profile"))
+      .WillOnce(Return(std::make_shared<OperationContext>()));
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ReadModifyWriteRow)
+      .WillOnce([](grpc::ClientContext&, Options const&,
+                   v2::ReadModifyWriteRowRequest const& request,
+                   bigtable_internal::OperationContext&) {
+        EXPECT_EQ("proto-profile", request.app_profile_id());
+        EXPECT_EQ(kTableName, request.table_name());
+        EXPECT_EQ("row", request.row_key());
+        return PermanentError();
+      });
+
+  v2::ReadModifyWriteRowRequest req;
+  req.set_app_profile_id("proto-profile");
+  req.set_table_name(kTableName);
+  req.set_row_key("row");
+
+  Options options = CallOptions();
+  options.unset<AppProfileIdOption>();
+  std::shared_ptr<DataConnectionImpl> conn =
+      TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(std::move(options));
+  EXPECT_THAT(conn->ReadModifyWriteRow(req),
+              StatusIs(StatusCode::kPermissionDenied));
+}
+
+TEST_F(DataConnectionTest,
+       AsyncReadModifyWriteRowAppProfileIdOptionOverridesRequest) {
+  auto factory = std::make_unique<MockOperationContextFactory>();
+  EXPECT_CALL(*factory, ReadModifyWriteRow(kTableName, "override-profile"))
+      .WillOnce(Return(std::make_shared<OperationContext>()))
+      .WillOnce(Return(std::make_shared<OperationContext>()));
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncReadModifyWriteRow)
+      .Times(2)
+      .WillRepeatedly(
+          [](google::cloud::CompletionQueue&,
+             std::shared_ptr<grpc::ClientContext> const&,
+             internal::ImmutableOptions const&,
+             v2::ReadModifyWriteRowRequest const& request,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ("override-profile", request.app_profile_id());
+            EXPECT_EQ(kTableName, request.table_name());
+            EXPECT_EQ("row", request.row_key());
+            return make_ready_future<StatusOr<v2::ReadModifyWriteRowResponse>>(
+                PermanentError());
+          });
+
+  std::shared_ptr<DataConnectionImpl> conn =
+      TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(
+      CallOptions().set<AppProfileIdOption>("override-profile"));
+
+  v2::ReadModifyWriteRowRequest req_with_stale_profile;
+  req_with_stale_profile.set_app_profile_id("stale-profile");
+  req_with_stale_profile.set_table_name(kTableName);
+  req_with_stale_profile.set_row_key("row");
+  EXPECT_THAT(conn->AsyncReadModifyWriteRow(req_with_stale_profile).get(),
+              StatusIs(StatusCode::kPermissionDenied));
+
+  v2::ReadModifyWriteRowRequest req_without_profile;
+  req_without_profile.set_table_name(kTableName);
+  req_without_profile.set_row_key("row");
+  EXPECT_THAT(conn->AsyncReadModifyWriteRow(req_without_profile).get(),
+              StatusIs(StatusCode::kPermissionDenied));
+}
+
+TEST_F(DataConnectionTest,
+       AsyncReadModifyWriteRowPreservesRequestAppProfileIdWhenOptionUnset) {
+  auto factory = std::make_unique<MockOperationContextFactory>();
+  EXPECT_CALL(*factory, ReadModifyWriteRow(kTableName, "proto-profile"))
+      .WillOnce(Return(std::make_shared<OperationContext>()));
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncReadModifyWriteRow)
+      .WillOnce(
+          [](google::cloud::CompletionQueue&,
+             std::shared_ptr<grpc::ClientContext> const&,
+             internal::ImmutableOptions const&,
+             v2::ReadModifyWriteRowRequest const& request,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ("proto-profile", request.app_profile_id());
+            EXPECT_EQ(kTableName, request.table_name());
+            EXPECT_EQ("row", request.row_key());
+            return make_ready_future<StatusOr<v2::ReadModifyWriteRowResponse>>(
+                PermanentError());
+          });
+
+  v2::ReadModifyWriteRowRequest req;
+  req.set_app_profile_id("proto-profile");
+  req.set_table_name(kTableName);
+  req.set_row_key("row");
+
+  Options options = CallOptions();
+  options.unset<AppProfileIdOption>();
+  std::shared_ptr<DataConnectionImpl> conn =
+      TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(std::move(options));
+  EXPECT_THAT(conn->AsyncReadModifyWriteRow(req).get(),
+              StatusIs(StatusCode::kPermissionDenied));
+}
+
 // The `AsyncRowReader` is tested extensively in `async_row_reader_test.cc`.
 // In this test, we just verify that the configuration is passed along.
 TEST_F(DataConnectionTest, AsyncReadRows) {
@@ -2807,6 +3100,26 @@ TEST_F(DataConnectionTest, AsyncReadRowsReverseScan) {
                       TestFilter());
 }
 
+TEST_F(DataConnectionTest, AsyncReadRowsNegativeRowsLimit) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncReadRows).Times(0);
+
+  MockFunction<future<bool>(bigtable::Row const&)> on_row;
+  EXPECT_CALL(on_row, Call).Times(0);
+
+  MockFunction<void(Status)> on_finish;
+  EXPECT_CALL(on_finish, Call).WillOnce([](Status const& status) {
+    EXPECT_THAT(status, StatusIs(StatusCode::kInvalidArgument,
+                                 HasSubstr("rows_limit cannot be negative")));
+  });
+
+  std::shared_ptr<DataConnectionImpl> conn = TestConnection(std::move(mock));
+  internal::OptionsSpan span(CallOptions());
+  conn->AsyncReadRows(kTableName, on_row.AsStdFunction(),
+                      on_finish.AsStdFunction(), TestRowSet(), -1,
+                      TestFilter());
+}
+
 TEST_F(DataConnectionTest, AsyncReadRowEmpty) {
 #ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
   auto mock_metric = std::make_unique<MockMetric>();
@@ -2860,8 +3173,12 @@ TEST_F(DataConnectionTest, AsyncReadRowSuccess) {
   auto mock_metric = std::make_unique<MockMetric>();
   EXPECT_CALL(*mock_metric, PreCall).Times(1);
   EXPECT_CALL(*mock_metric, PostCall).Times(1);
-  EXPECT_CALL(*mock_metric, OnDone).Times(1);
-  EXPECT_CALL(*mock_metric, ElementRequest).Times(0);
+  EXPECT_CALL(*mock_metric, OnDone)
+      .WillOnce(
+          [](opentelemetry::context::Context const&, OnDoneParams const& p) {
+            EXPECT_STATUS_OK(p.operation_status);
+          });
+  EXPECT_CALL(*mock_metric, ElementRequest).Times(1);
   EXPECT_CALL(*mock_metric, ElementDelivery).Times(1);
   auto fake_metric = std::make_shared<CloningMetric>(std::move(mock_metric));
   auto clock = std::make_shared<testing_util::FakeSteadyClock>();
@@ -2913,6 +3230,105 @@ TEST_F(DataConnectionTest, AsyncReadRowSuccess) {
   ASSERT_STATUS_OK(resp);
   EXPECT_TRUE(resp->first);
   EXPECT_EQ("row", resp->second.row_key());
+}
+
+TEST_F(DataConnectionTest, AsyncReadRowParserFailureAfterRow) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncReadRows)
+      .WillOnce(
+          [](CompletionQueue const&,
+             std::shared_ptr<grpc::ClientContext> const&,
+             internal::ImmutableOptions const&,
+             v2::ReadRowsRequest const& request,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(1, request.rows_limit());
+            EXPECT_THAT(request.rows().row_keys(), ElementsAre("row"));
+
+            auto stream = std::make_unique<MockAsyncReadRowsStream>();
+            ::testing::InSequence s;
+            EXPECT_CALL(*stream, Start).WillOnce([] {
+              return make_ready_future(true);
+            });
+            EXPECT_CALL(*stream, Read).WillOnce([] {
+              v2::ReadRowsResponse r;
+              v2::ReadRowsResponse::CellChunk& c1 = *r.add_chunks();
+              c1.set_row_key("row");
+              c1.mutable_family_name()->set_value("cf");
+              c1.mutable_qualifier()->set_value("cq");
+              c1.set_commit_row(true);
+              v2::ReadRowsResponse::CellChunk& bad = *r.add_chunks();
+              bad.set_row_key("a");
+              bad.mutable_family_name()->set_value("cf");
+              bad.mutable_qualifier()->set_value("cq");
+              bad.set_commit_row(true);
+              return make_ready_future(std::make_optional(std::move(r)));
+            });
+            EXPECT_CALL(*stream, Cancel);
+            EXPECT_CALL(*stream, Read).WillOnce([] {
+              return make_ready_future<std::optional<v2::ReadRowsResponse>>({});
+            });
+            EXPECT_CALL(*stream, Finish).WillOnce([] {
+              return make_ready_future(Status{});
+            });
+            return stream;
+          });
+
+  std::shared_ptr<DataConnectionImpl> conn = TestConnection(std::move(mock));
+  internal::OptionsSpan span(CallOptions());
+  StatusOr<std::pair<bool, bigtable::Row>> resp =
+      conn->AsyncReadRow(kTableName, "row", TestFilter()).get();
+  EXPECT_THAT(resp,
+              StatusIs(StatusCode::kInternal, Not(HasSubstr("more than one"))));
+}
+
+TEST_F(DataConnectionTest, AsyncReadRowExtraRowFails) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncReadRows)
+      .WillOnce(
+          [](CompletionQueue const&,
+             std::shared_ptr<grpc::ClientContext> const&,
+             internal::ImmutableOptions const&,
+             v2::ReadRowsRequest const& request,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(1, request.rows_limit());
+            EXPECT_THAT(request.rows().row_keys(), ElementsAre("row"));
+
+            auto stream = std::make_unique<MockAsyncReadRowsStream>();
+            ::testing::InSequence s;
+            EXPECT_CALL(*stream, Start).WillOnce([] {
+              return make_ready_future(true);
+            });
+            EXPECT_CALL(*stream, Read).WillOnce([] {
+              v2::ReadRowsResponse r;
+              v2::ReadRowsResponse::CellChunk& c1 = *r.add_chunks();
+              c1.set_row_key("row");
+              c1.mutable_family_name()->set_value("cf");
+              c1.mutable_qualifier()->set_value("cq");
+              c1.set_commit_row(true);
+              v2::ReadRowsResponse::CellChunk& c2 = *r.add_chunks();
+              c2.set_row_key("row2");
+              c2.mutable_family_name()->set_value("cf");
+              c2.mutable_qualifier()->set_value("cq");
+              c2.set_commit_row(true);
+              return make_ready_future(std::make_optional(std::move(r)));
+            });
+            EXPECT_CALL(*stream, Cancel);
+            EXPECT_CALL(*stream, Read).WillOnce([] {
+              return make_ready_future<std::optional<v2::ReadRowsResponse>>({});
+            });
+            EXPECT_CALL(*stream, Finish).WillOnce([] {
+              return make_ready_future(Status{});
+            });
+            return stream;
+          });
+
+  std::shared_ptr<DataConnectionImpl> conn = TestConnection(std::move(mock));
+  internal::OptionsSpan span(CallOptions());
+  StatusOr<std::pair<bool, bigtable::Row>> resp =
+      conn->AsyncReadRow(kTableName, "row", TestFilter()).get();
+  EXPECT_THAT(resp,
+              StatusIs(StatusCode::kInternal,
+                       HasSubstr("AsyncRowReader returned more than one row")));
 }
 
 TEST_F(DataConnectionTest, AsyncReadRowFailure) {
@@ -3391,7 +3807,11 @@ TEST_F(DataConnectionTest, ExecuteQuerySuccessWithQueryPlanRefresh) {
   auto mock_metric = std::make_unique<MockMetric>();
   EXPECT_CALL(*mock_metric, PreCall).Times(2);
   EXPECT_CALL(*mock_metric, PostCall).Times(2);
-  EXPECT_CALL(*mock_metric, OnDone).Times(2);
+  EXPECT_CALL(*mock_metric, OnDone)
+      .WillOnce(
+          [](opentelemetry::context::Context const&, OnDoneParams const& p) {
+            EXPECT_THAT(p.operation_status, testing_util::IsOk());
+          });
   EXPECT_CALL(*mock_metric, ElementRequest).Times(3);
   EXPECT_CALL(*mock_metric, ElementDelivery).Times(3);
   auto fake_metric = std::make_shared<CloningMetric>(std::move(mock_metric));
@@ -3566,7 +3986,11 @@ TEST_F(DataConnectionTest, PrepareAndExecuteQuerySuccessWithQueryPlanRefresh) {
   auto mock_metric_execute_query = std::make_unique<MockMetric>();
   EXPECT_CALL(*mock_metric_execute_query, PreCall).Times(2);
   EXPECT_CALL(*mock_metric_execute_query, PostCall).Times(2);
-  EXPECT_CALL(*mock_metric_execute_query, OnDone).Times(2);
+  EXPECT_CALL(*mock_metric_execute_query, OnDone)
+      .WillOnce(
+          [](opentelemetry::context::Context const&, OnDoneParams const& p) {
+            EXPECT_THAT(p.operation_status, testing_util::IsOk());
+          });
   EXPECT_CALL(*mock_metric_execute_query, ElementRequest).Times(3);
   EXPECT_CALL(*mock_metric_execute_query, ElementDelivery).Times(3);
 
@@ -3742,7 +4166,11 @@ TEST_F(DataConnectionTest,
   auto mock_metric_execute_query = std::make_unique<MockMetric>();
   EXPECT_CALL(*mock_metric_execute_query, PreCall).Times(2);
   EXPECT_CALL(*mock_metric_execute_query, PostCall).Times(2);
-  EXPECT_CALL(*mock_metric_execute_query, OnDone).Times(2);
+  EXPECT_CALL(*mock_metric_execute_query, OnDone)
+      .WillOnce(
+          [](opentelemetry::context::Context const&, OnDoneParams const& p) {
+            EXPECT_THAT(p.operation_status, testing_util::IsOk());
+          });
   EXPECT_CALL(*mock_metric_execute_query, ElementRequest).Times(3);
   EXPECT_CALL(*mock_metric_execute_query, ElementDelivery).Times(3);
 
@@ -3956,6 +4384,339 @@ TEST_F(DataConnectionTest, ExecuteQueryFailureWithSchemaChange) {
   fake_cq_impl->SimulateCompletion(false);
 }
 
+TEST_F(DataConnectionTest,
+       ExecuteQueryInitialQueryPlanRefreshFailureDoesNotCallOnDone) {
+#ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+  auto mock_metric = std::make_unique<MockMetric>();
+  EXPECT_CALL(*mock_metric, PreCall).Times(0);
+  EXPECT_CALL(*mock_metric, PostCall).Times(0);
+  EXPECT_CALL(*mock_metric, OnDone).Times(0);
+  EXPECT_CALL(*mock_metric, ElementRequest).Times(0);
+  EXPECT_CALL(*mock_metric, ElementDelivery).Times(0);
+  auto fake_metric = std::make_shared<CloningMetric>(std::move(mock_metric));
+  auto clock = std::make_shared<testing_util::FakeSteadyClock>();
+  auto factory = std::make_unique<FakeOperationContextFactory>(
+      TableResourceLabels{}, TableDataLabels{}, fake_metric, clock);
+#else
+  auto factory = std::make_unique<SimpleOperationContextFactory>();
+#endif
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ExecuteQuery).Times(0);
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto refresh_fn = []() {
+    return make_ready_future(
+        StatusOr<v2::PrepareQueryResponse>(PermanentError()));
+  };
+  auto query_plan = QueryPlan::Create(CompletionQueue(fake_cq_impl),
+                                      TransientError(), std::move(refresh_fn));
+
+  auto conn = TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(CallOptions());
+  Project p("test-project");
+  bigtable::SqlStatement statement("SELECT key, val FROM t");
+  bigtable::InstanceResource instance(p, "test-instance");
+  bigtable::PreparedQuery pq(instance, statement, std::move(query_plan));
+  auto bq = pq.BindParameters({});
+
+  {
+    auto row_stream = conn->ExecuteQuery({std::move(bq)});
+    int row_count = 0;
+    for (auto const& row : row_stream) {
+      ++row_count;
+      EXPECT_THAT(row, StatusIs(StatusCode::kPermissionDenied));
+    }
+    EXPECT_EQ(row_count, 1);
+  }
+}
+
+TEST_F(DataConnectionTest,
+       ExecuteQueryPlanExpiredThenRefreshFailureCallsOnDoneOnce) {
+#ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+  auto mock_metric = std::make_unique<MockMetric>();
+  EXPECT_CALL(*mock_metric, PreCall).Times(1);
+  EXPECT_CALL(*mock_metric, PostCall).Times(1);
+  EXPECT_CALL(*mock_metric, OnDone)
+      .WillOnce(
+          [](opentelemetry::context::Context const&, OnDoneParams const& p) {
+            EXPECT_THAT(p.operation_status,
+                        StatusIs(StatusCode::kPermissionDenied));
+          });
+  EXPECT_CALL(*mock_metric, ElementRequest).Times(0);
+  EXPECT_CALL(*mock_metric, ElementDelivery).Times(0);
+  auto fake_metric = std::make_shared<CloningMetric>(std::move(mock_metric));
+  auto clock = std::make_shared<testing_util::FakeSteadyClock>();
+  auto factory = std::make_unique<FakeOperationContextFactory>(
+      TableResourceLabels{}, TableDataLabels{}, fake_metric, clock);
+#else
+  auto factory = std::make_unique<SimpleOperationContextFactory>();
+#endif
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+
+  auto refresh_fn = []() {
+    return make_ready_future(
+        StatusOr<v2::PrepareQueryResponse>(PermanentError()));
+  };
+  auto query_plan =
+      QueryPlan::Create(CompletionQueue(fake_cq_impl),
+                        std::move(initial_pq_response), std::move(refresh_fn));
+
+  EXPECT_CALL(*mock, ExecuteQuery)
+      .WillOnce(
+          [&](auto, auto const&, v2::ExecuteQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.prepared_query(), "test-pq-id-initial");
+            auto error_stream = std::make_unique<MockExecuteQueryStream>();
+            EXPECT_CALL(*error_stream, Read).WillOnce(Return(QueryPlanError()));
+            return error_stream;
+          });
+
+  auto conn = TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(CallOptions());
+  Project p("test-project");
+  bigtable::SqlStatement statement("SELECT key, val FROM t");
+  bigtable::InstanceResource instance(p, "test-instance");
+  bigtable::PreparedQuery pq(instance, statement, std::move(query_plan));
+  auto bq = pq.BindParameters({});
+
+  {
+    auto row_stream = conn->ExecuteQuery({std::move(bq)});
+    int row_count = 0;
+    for (auto const& row : row_stream) {
+      ++row_count;
+      EXPECT_THAT(row, StatusIs(StatusCode::kPermissionDenied));
+    }
+    EXPECT_EQ(row_count, 1);
+  }
+  fake_cq_impl->SimulateCompletion(false);
+}
+
+TEST_F(DataConnectionTest, ExecuteQueryUnconsumedRowStreamDoesNotCallOnDone) {
+#ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+  auto mock_metric = std::make_unique<MockMetric>();
+  EXPECT_CALL(*mock_metric, PreCall).Times(0);
+  EXPECT_CALL(*mock_metric, PostCall).Times(0);
+  EXPECT_CALL(*mock_metric, OnDone).Times(0);
+  EXPECT_CALL(*mock_metric, ElementRequest).Times(0);
+  EXPECT_CALL(*mock_metric, ElementDelivery).Times(0);
+  auto fake_metric = std::make_shared<CloningMetric>(std::move(mock_metric));
+  auto clock = std::make_shared<testing_util::FakeSteadyClock>();
+  auto factory = std::make_unique<FakeOperationContextFactory>(
+      TableResourceLabels{}, TableDataLabels{}, fake_metric, clock);
+#else
+  auto factory = std::make_unique<SimpleOperationContextFactory>();
+#endif
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ExecuteQuery).Times(0);
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  v2::PrepareQueryResponse pq_response;
+  pq_response.set_prepared_query("test-pq-id");
+  *pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+  auto refresh_fn = []() {
+    return make_ready_future(
+        StatusOr<v2::PrepareQueryResponse>(PermanentError()));
+  };
+  auto query_plan =
+      QueryPlan::Create(CompletionQueue(fake_cq_impl), std::move(pq_response),
+                        std::move(refresh_fn));
+
+  auto conn = TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(CallOptions());
+  Project p("test-project");
+  bigtable::SqlStatement statement("SELECT key, val FROM t");
+  bigtable::InstanceResource instance(p, "test-instance");
+  bigtable::PreparedQuery pq(instance, statement, std::move(query_plan));
+  auto bq = pq.BindParameters({});
+
+  {
+    auto row_stream = conn->ExecuteQuery({std::move(bq)});
+    (void)row_stream;
+  }
+  fake_cq_impl->SimulateCompletion(false);
+}
+
+#if !defined(_WIN32) && !defined(__MACH__)
+#ifdef GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+TEST_F(DataConnectionTest,
+       ExecuteQueryApplicationBlockingLatencyWithQueryPlanRefresh) {
+  auto app_histogram = std::make_unique<testing_util::MockHistogram<double>>();
+  EXPECT_CALL(
+      *app_histogram,
+      Record(::testing::A<double>(),
+             ::testing::A<opentelemetry::common::KeyValueIterable const&>(),
+             ::testing::A<opentelemetry::context::Context const&>()))
+      .WillOnce([](double value, opentelemetry::common::KeyValueIterable const&,
+                   opentelemetry::context::Context const&) {
+        EXPECT_DOUBLE_EQ(value, 11.0);
+      })
+      .WillOnce([](double value, opentelemetry::common::KeyValueIterable const&,
+                   opentelemetry::context::Context const&) {
+        EXPECT_DOUBLE_EQ(value, 17.0);
+      });
+
+  auto op_histogram = std::make_unique<testing_util::MockHistogram<double>>();
+  EXPECT_CALL(
+      *op_histogram,
+      Record(::testing::A<double>(),
+             ::testing::A<opentelemetry::common::KeyValueIterable const&>(),
+             ::testing::A<opentelemetry::context::Context const&>()))
+      .WillOnce([](double value, opentelemetry::common::KeyValueIterable const&,
+                   opentelemetry::context::Context const&) {
+        EXPECT_DOUBLE_EQ(value, 28.0);
+      });
+
+  opentelemetry::nostd::shared_ptr<testing_util::MockMeter> mock_meter =
+      std::make_shared<testing_util::MockMeter>();
+  EXPECT_CALL(*mock_meter, CreateDoubleHistogram)
+      .WillOnce([mock = std::move(app_histogram)](
+                    opentelemetry::nostd::string_view name,
+                    opentelemetry::nostd::string_view,
+                    opentelemetry::nostd::string_view) mutable {
+        EXPECT_THAT(name, Eq("application_latencies"));
+        return std::move(mock);
+      })
+      .WillOnce([mock = std::move(op_histogram)](
+                    opentelemetry::nostd::string_view name,
+                    opentelemetry::nostd::string_view,
+                    opentelemetry::nostd::string_view) mutable {
+        EXPECT_THAT(name, Eq("operation_latencies"));
+        return std::move(mock);
+      });
+
+  opentelemetry::nostd::shared_ptr<testing_util::MockMeterProvider>
+      mock_provider = std::make_shared<testing_util::MockMeterProvider>();
+  EXPECT_CALL(*mock_provider, GetMeter)
+#if OPENTELEMETRY_ABI_VERSION_NO >= 2
+      .Times(2)
+      .WillRepeatedly(
+          [&](opentelemetry::nostd::string_view,
+              opentelemetry::nostd::string_view,
+              opentelemetry::nostd::string_view,
+              opentelemetry::common::KeyValueIterable const*) mutable {
+#else
+      .Times(2)
+      .WillRepeatedly([&](opentelemetry::nostd::string_view,
+                          opentelemetry::nostd::string_view,
+                          opentelemetry::nostd::string_view) mutable {
+#endif
+            return mock_meter;
+          });
+
+  auto app_metric =
+      std::make_shared<ApplicationBlockingLatency>("scope", mock_provider);
+  auto op_metric = std::make_shared<OperationLatency>("scope", mock_provider);
+  auto clock = std::make_shared<testing_util::FakeSteadyClock>();
+  clock->SetTime(std::chrono::steady_clock::time_point{} +
+                 std::chrono::hours(24));
+
+  auto factory = std::make_unique<MockOperationContextFactory>();
+  EXPECT_CALL(*factory, ExecuteQuery).WillOnce([&](auto const&, auto const&) {
+    std::vector<std::shared_ptr<Metric const>> metrics{app_metric, op_metric};
+    return std::make_shared<OperationContext>(
+        CloneMetrics(
+            TableResourceLabels{"p", "i", "", "", ""},
+            TableDataLabels{"ExecuteQuery", "true", "c", "u", kAppProfile, ""},
+            metrics),
+        clock);
+  });
+
+  auto constexpr kResultMetadataText = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+      columns {
+        name: "value"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+
+  v2::PrepareQueryResponse refresh_pq_response;
+  refresh_pq_response.set_prepared_query("test-pq-id-refresh");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, refresh_pq_response.mutable_metadata()));
+  *refresh_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto refresh_fn = [&]() {
+    return make_ready_future(make_status_or(refresh_pq_response));
+  };
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, ExecuteQuery)
+      .WillOnce(
+          [&](auto, auto const&, v2::ExecuteQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.prepared_query(), "test-pq-id-initial");
+            auto error_stream = std::make_unique<MockExecuteQueryStream>();
+            EXPECT_CALL(*error_stream, Read).WillOnce(Return(QueryPlanError()));
+            return error_stream;
+          })
+      .WillOnce(
+          [&](auto, auto const&, v2::ExecuteQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.prepared_query(), "test-pq-id-refresh");
+            auto stream = std::make_unique<MockExecuteQueryStream>();
+            EXPECT_CALL(*stream, Read)
+                .WillOnce([&](v2::ExecuteQueryResponse* r) {
+                  MakeResponse(*r->mutable_results(), {"r1", "v1"}, "token-1",
+                               false);
+                  return std::nullopt;
+                })
+                .WillOnce([&](v2::ExecuteQueryResponse* r) {
+                  MakeResponse(*r->mutable_results(), {"r2", "v2"},
+                               "sentinel-token", false);
+                  return std::nullopt;
+                })
+                .WillOnce(Return(google::cloud::Status()));
+            return stream;
+          });
+
+  auto conn = TestConnection(std::move(mock), std::move(factory));
+  internal::OptionsSpan span(CallOptions());
+  Project p("test-project");
+  bigtable::SqlStatement statement("SELECT * FROM the-table");
+  bigtable::InstanceResource instance(p, "test-instance");
+  auto query_plan =
+      QueryPlan::Create(CompletionQueue(fake_cq_impl),
+                        std::move(initial_pq_response), std::move(refresh_fn));
+  bigtable::PreparedQuery prepared_query(instance, statement,
+                                         std::move(query_plan));
+  auto bq = prepared_query.BindParameters({});
+
+  {
+    auto row_stream = conn->ExecuteQuery({std::move(bq)});
+    std::vector<std::chrono::milliseconds> user_blocking_times{
+        std::chrono::milliseconds(11), std::chrono::milliseconds(17)};
+    std::size_t idx = 0;
+    for (auto const& row : row_stream) {
+      ASSERT_STATUS_OK(row);
+      clock->AdvanceTime(user_blocking_times.at(idx++));
+    }
+    EXPECT_EQ(idx, std::size_t{2});
+  }
+  fake_cq_impl->SimulateCompletion(false);
+}
+#endif  // GOOGLE_CLOUD_CPP_BIGTABLE_WITH_OTEL_METRICS
+#endif  // !defined(_WIN32) && !defined(__MACH__)
+
 TEST_F(DataConnectionTest, PrepareQueryFailsOnInvalidType) {
   auto mock = std::make_shared<MockBigtableStub>();
   auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
@@ -4048,6 +4809,840 @@ TEST_F(DataConnectionTest, AsyncPrepareQueryFailsOnInvalidType) {
               StatusIs(StatusCode::kInternal, "Column type cannot be empty"));
 
   fake_cq_impl->SimulateCompletion(false);
+}
+
+TEST_F(DataConnectionTest,
+       PrepareQueryExpiredRefreshDoesNotDeadlockDefaultBackgroundThreads) {
+  char constexpr kResultMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+      columns {
+        name: "value"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::milliseconds(500));
+
+  v2::PrepareQueryResponse refresh_pq_response;
+  refresh_pq_response.set_prepared_query("test-pq-id-refresh");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, refresh_pq_response.mutable_metadata()));
+  *refresh_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::hours(1));
+
+  std::promise<void> refresh_done;
+  std::future<void> refresh_done_future = refresh_done.get_future();
+  std::atomic<bool> notified{false};
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, PrepareQuery)
+      .WillOnce([&](grpc::ClientContext&, Options const&,
+                    v2::PrepareQueryRequest const&,
+                    bigtable_internal::OperationContext&) {
+        return initial_pq_response;
+      });
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue& cq, std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions options,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.instance_name(),
+                      "projects/test-project/instances/test-instance");
+            EXPECT_EQ(request.app_profile_id(), kAppProfile);
+            auto p =
+                std::make_shared<promise<StatusOr<v2::PrepareQueryResponse>>>();
+            future<StatusOr<v2::PrepareQueryResponse>> f = p->get_future();
+            cq.RunAsync([p, options = std::move(options), refresh_pq_response,
+                         &refresh_done, &notified]() mutable {
+              internal::OptionsSpan span(std::move(options));
+              p->set_value(std::move(refresh_pq_response));
+              if (!notified.exchange(true)) refresh_done.set_value();
+            });
+            return f;
+          });
+  EXPECT_CALL(*mock, ExecuteQuery)
+      .WillOnce(
+          [&](std::shared_ptr<grpc::ClientContext> const&, Options const&,
+              v2::ExecuteQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.prepared_query(), "test-pq-id-refresh");
+            auto stream = std::make_unique<MockExecuteQueryStream>();
+            EXPECT_CALL(*stream, Read)
+                .WillOnce(Return(google::cloud::Status{}));
+            return stream;
+          });
+  EXPECT_CALL(*mock, AsyncMutateRow)
+      .WillOnce(
+          [](CompletionQueue& cq, std::shared_ptr<grpc::ClientContext> const&,
+             google::cloud::internal::ImmutableOptions options,
+             v2::MutateRowRequest const&,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            auto p =
+                std::make_shared<promise<StatusOr<v2::MutateRowResponse>>>();
+            future<StatusOr<v2::MutateRowResponse>> f = p->get_future();
+            cq.RunAsync([p, options = std::move(options)]() mutable {
+              internal::OptionsSpan span(std::move(options));
+              p->set_value(v2::MutateRowResponse{});
+            });
+            return f;
+          });
+
+  {
+    std::unique_ptr<BackgroundThreads> background =
+        internal::MakeBackgroundThreadsFactory(
+            bigtable::internal::DefaultDataOptions(Options{}))();
+    std::shared_ptr<bigtable::DataConnection> conn =
+        TestConnection(std::move(background), std::move(mock),
+                       std::make_unique<SimpleOperationContextFactory>());
+    internal::OptionsSpan span(CallOptions());
+
+    bigtable::InstanceResource instance(Project("test-project"),
+                                        "test-instance");
+    bigtable::SqlStatement statement("SELECT * FROM the-table");
+    StatusOr<bigtable::PreparedQuery> prepared_query =
+        conn->PrepareQuery({instance, statement});
+    ASSERT_STATUS_OK(prepared_query);
+
+    ASSERT_EQ(refresh_done_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    bigtable::RowStream row_stream =
+        conn->ExecuteQuery({prepared_query->BindParameters({})});
+    for (StatusOr<bigtable::QueryRow> const& row : row_stream) {
+      ASSERT_STATUS_OK(row);
+    }
+
+    future<Status> apply_status =
+        conn->AsyncApply(kTableName, IdempotentMutation("row"));
+    ASSERT_STATUS_OK(apply_status.get());
+  }
+}
+
+TEST_F(DataConnectionTest,
+       AsyncPrepareQueryExpiredRefreshDoesNotDeadlockDefaultBackgroundThreads) {
+  char constexpr kResultMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+      columns {
+        name: "value"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::milliseconds(500));
+
+  v2::PrepareQueryResponse refresh_pq_response;
+  refresh_pq_response.set_prepared_query("test-pq-id-refresh");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kResultMetadataText, refresh_pq_response.mutable_metadata()));
+  *refresh_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::hours(1));
+
+  std::promise<void> refresh_done;
+  std::future<void> refresh_done_future = refresh_done.get_future();
+  std::atomic<bool> notified{false};
+
+  auto mock = std::make_shared<MockBigtableStub>();
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue& cq, std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions options,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.instance_name(),
+                      "projects/test-project/instances/test-instance");
+            EXPECT_EQ(request.app_profile_id(), kAppProfile);
+            auto p =
+                std::make_shared<promise<StatusOr<v2::PrepareQueryResponse>>>();
+            future<StatusOr<v2::PrepareQueryResponse>> f = p->get_future();
+            cq.RunAsync([p, options = std::move(options),
+                         initial_pq_response]() mutable {
+              internal::OptionsSpan span(std::move(options));
+              p->set_value(std::move(initial_pq_response));
+            });
+            return f;
+          })
+      .WillOnce(
+          [&](CompletionQueue& cq, std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions options,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.instance_name(),
+                      "projects/test-project/instances/test-instance");
+            EXPECT_EQ(request.app_profile_id(), kAppProfile);
+            auto p =
+                std::make_shared<promise<StatusOr<v2::PrepareQueryResponse>>>();
+            future<StatusOr<v2::PrepareQueryResponse>> f = p->get_future();
+            cq.RunAsync([p, options = std::move(options), refresh_pq_response,
+                         &refresh_done, &notified]() mutable {
+              internal::OptionsSpan span(std::move(options));
+              p->set_value(std::move(refresh_pq_response));
+              if (!notified.exchange(true)) refresh_done.set_value();
+            });
+            return f;
+          });
+  EXPECT_CALL(*mock, ExecuteQuery)
+      .WillOnce(
+          [&](std::shared_ptr<grpc::ClientContext> const&, Options const&,
+              v2::ExecuteQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(request.prepared_query(), "test-pq-id-refresh");
+            auto stream = std::make_unique<MockExecuteQueryStream>();
+            EXPECT_CALL(*stream, Read)
+                .WillOnce(Return(google::cloud::Status{}));
+            return stream;
+          });
+  EXPECT_CALL(*mock, AsyncMutateRow)
+      .WillOnce(
+          [](CompletionQueue& cq, std::shared_ptr<grpc::ClientContext> const&,
+             google::cloud::internal::ImmutableOptions options,
+             v2::MutateRowRequest const&,
+             std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            auto p =
+                std::make_shared<promise<StatusOr<v2::MutateRowResponse>>>();
+            future<StatusOr<v2::MutateRowResponse>> f = p->get_future();
+            cq.RunAsync([p, options = std::move(options)]() mutable {
+              internal::OptionsSpan span(std::move(options));
+              p->set_value(v2::MutateRowResponse{});
+            });
+            return f;
+          });
+
+  {
+    std::unique_ptr<BackgroundThreads> background =
+        internal::MakeBackgroundThreadsFactory(
+            bigtable::internal::DefaultDataOptions(Options{}))();
+    std::shared_ptr<bigtable::DataConnection> conn =
+        TestConnection(std::move(background), std::move(mock),
+                       std::make_unique<SimpleOperationContextFactory>());
+    internal::OptionsSpan span(CallOptions());
+
+    bigtable::InstanceResource instance(Project("test-project"),
+                                        "test-instance");
+    bigtable::SqlStatement statement("SELECT * FROM the-table");
+    StatusOr<bigtable::PreparedQuery> prepared_query =
+        conn->AsyncPrepareQuery({instance, statement}).get();
+    ASSERT_STATUS_OK(prepared_query);
+
+    ASSERT_EQ(refresh_done_future.wait_for(std::chrono::seconds(5)),
+              std::future_status::ready);
+
+    bigtable::RowStream row_stream =
+        conn->ExecuteQuery({prepared_query->BindParameters({})});
+    for (StatusOr<bigtable::QueryRow> const& row : row_stream) {
+      ASSERT_STATUS_OK(row);
+    }
+
+    future<Status> apply_status =
+        conn->AsyncApply(kTableName, IdempotentMutation("row"));
+    ASSERT_STATUS_OK(apply_status.get());
+  }
+}
+
+TEST_F(DataConnectionTest, PrepareQueryFailsOnEmptyColumns) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  v2::PrepareQueryResponse pq_response;
+  pq_response.set_prepared_query("test-pq-id-empty");
+  *pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+
+  EXPECT_CALL(*mock, PrepareQuery)
+      .WillOnce(
+          [&](grpc::ClientContext&, Options const&,
+              v2::PrepareQueryRequest const&,
+              bigtable_internal::OperationContext&) { return pq_response; });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  internal::OptionsSpan span(CallOptions());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+  StatusOr<bigtable::PreparedQuery> prepared_query = conn->PrepareQuery(params);
+  EXPECT_THAT(prepared_query,
+              StatusIs(StatusCode::kInternal,
+                       "ResultSetMetadata columns cannot be empty"));
+}
+
+TEST_F(DataConnectionTest, AsyncPrepareQueryFailsOnEmptyColumns) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  v2::PrepareQueryResponse pq_response;
+  pq_response.set_prepared_query("test-pq-id-empty");
+  *pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(3600));
+
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(pq_response));
+          });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  internal::OptionsSpan span(CallOptions());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+  StatusOr<bigtable::PreparedQuery> prepared_query =
+      conn->AsyncPrepareQuery(params).get();
+  EXPECT_THAT(prepared_query,
+              StatusIs(StatusCode::kInternal,
+                       "ResultSetMetadata columns cannot be empty"));
+}
+
+TEST_F(DataConnectionTest,
+       AsyncPrepareQueryBackgroundTimerRefreshWithoutActiveOptionsSpan) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  char constexpr kValidMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kValidMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(10));
+
+  v2::PrepareQueryResponse refresh_pq_response_1 = initial_pq_response;
+  refresh_pq_response_1.set_prepared_query("test-pq-id-refresh-1");
+  v2::PrepareQueryResponse refresh_pq_response_2 = initial_pq_response;
+  refresh_pq_response_2.set_prepared_query("test-pq-id-refresh-2");
+
+  promise<StatusOr<v2::PrepareQueryResponse>> initial_promise;
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            EXPECT_EQ("projects/the-project/instances/the-instance",
+                      request.instance_name());
+            EXPECT_EQ("SELECT * FROM the-table", request.query());
+            return initial_promise.get_future();
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            EXPECT_EQ("projects/the-project/instances/the-instance",
+                      request.instance_name());
+            EXPECT_EQ("SELECT * FROM the-table", request.query());
+            return make_ready_future(make_status_or(refresh_pq_response_1));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future(make_status_or(refresh_pq_response_2));
+          });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+
+  future<StatusOr<bigtable::PreparedQuery>> pq_future = [&] {
+    internal::OptionsSpan span(CallOptions());
+    return conn->AsyncPrepareQuery(params);
+  }();
+
+  // Verify the caller's OptionsSpan has been destroyed before the async
+  // continuation and background refresh timers run.
+  ASSERT_FALSE(internal::CurrentOptions().has<AppProfileIdOption>());
+  ASSERT_FALSE(internal::CurrentOptions()
+                   .has<bigtable::experimental::
+                            QueryPlanRefreshFunctionRetryPolicyOption>());
+
+  initial_promise.set_value(initial_pq_response);
+  StatusOr<bigtable::PreparedQuery> prepared_query = pq_future.get();
+  ASSERT_STATUS_OK(prepared_query);
+  ASSERT_STATUS_OK(prepared_query->response());
+  EXPECT_EQ(prepared_query->response()->prepared_query(), "test-pq-id-initial");
+
+  // Trigger two consecutive background timer refreshes without an active
+  // OptionsSpan to ensure captured options remain valid across refreshes.
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  ASSERT_STATUS_OK(prepared_query->response());
+  EXPECT_EQ(prepared_query->response()->prepared_query(),
+            "test-pq-id-refresh-1");
+
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  ASSERT_STATUS_OK(prepared_query->response());
+  EXPECT_EQ(prepared_query->response()->prepared_query(),
+            "test-pq-id-refresh-2");
+
+  fake_cq_impl->SimulateCompletion(false);
+}
+
+TEST_F(DataConnectionTest,
+       PrepareQueryResponseRefreshWithoutActiveOptionsSpan) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  char constexpr kValidMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kValidMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(10));
+
+  v2::PrepareQueryResponse refresh_pq_response_1 = initial_pq_response;
+  refresh_pq_response_1.set_prepared_query("test-pq-id-refresh-1");
+  v2::PrepareQueryResponse refresh_pq_response_2 = initial_pq_response;
+  refresh_pq_response_2.set_prepared_query("test-pq-id-refresh-2");
+
+  EXPECT_CALL(*mock, PrepareQuery)
+      .WillOnce([&](grpc::ClientContext&, Options const&,
+                    v2::PrepareQueryRequest const& request,
+                    bigtable_internal::OperationContext&) {
+        EXPECT_EQ(kAppProfile, request.app_profile_id());
+        return initial_pq_response;
+      });
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future<StatusOr<v2::PrepareQueryResponse>>(
+                PermanentError());
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future(make_status_or(refresh_pq_response_1));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future<StatusOr<v2::PrepareQueryResponse>>(
+                PermanentError());
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future(make_status_or(refresh_pq_response_2));
+          });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+
+  StatusOr<bigtable::PreparedQuery> prepared_query = [&] {
+    internal::OptionsSpan span(CallOptions());
+    return conn->PrepareQuery(params);
+  }();
+  ASSERT_STATUS_OK(prepared_query);
+  ASSERT_FALSE(internal::CurrentOptions().has<AppProfileIdOption>());
+
+  // Simulate failed background timer refresh so QueryPlan enters kBegin.
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  EXPECT_EQ(fake_cq_impl->size(), 0);
+
+  // PreparedQuery::response() triggers refresh without an active OptionsSpan
+  // on the caller thread.
+  StatusOr<v2::PrepareQueryResponse> pq_resp = prepared_query->response();
+  ASSERT_STATUS_OK(pq_resp);
+  EXPECT_EQ(pq_resp->prepared_query(), "test-pq-id-refresh-1");
+
+  // Repeat for BoundQuery::response() without an active OptionsSpan.
+  bigtable::BoundQuery bound_query = prepared_query->BindParameters({});
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  EXPECT_EQ(fake_cq_impl->size(), 0);
+
+  StatusOr<v2::PrepareQueryResponse> bq_resp = bound_query.response();
+  ASSERT_STATUS_OK(bq_resp);
+  EXPECT_EQ(bq_resp->prepared_query(), "test-pq-id-refresh-2");
+
+  fake_cq_impl->SimulateCompletion(false);
+}
+
+TEST_F(DataConnectionTest, ClientAsyncPrepareQueryAndResponseRefreshEndToEnd) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  char constexpr kValidMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("client-pq-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kValidMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(10));
+
+  v2::PrepareQueryResponse timer_refreshed_response = initial_pq_response;
+  timer_refreshed_response.set_prepared_query("client-pq-timer-refresh");
+  v2::PrepareQueryResponse manual_refreshed_response = initial_pq_response;
+  manual_refreshed_response.set_prepared_query("client-pq-response-refresh");
+
+  promise<StatusOr<v2::PrepareQueryResponse>> initial_promise;
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return initial_promise.get_future();
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future(make_status_or(timer_refreshed_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future<StatusOr<v2::PrepareQueryResponse>>(
+                PermanentError());
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const& request,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            EXPECT_EQ(kAppProfile, request.app_profile_id());
+            return make_ready_future(make_status_or(manual_refreshed_response));
+          });
+
+  auto conn = std::make_shared<DataConnectionImpl>(
+      std::move(mock_bg), std::move(mock),
+      std::make_unique<SimpleOperationContextFactory>(),
+      std::make_shared<NoopMutateRowsLimiter>(), CallOptions());
+  bigtable::Client client(std::move(conn));
+
+  bigtable::InstanceResource instance(google::cloud::Project("the-project"),
+                                      "the-instance");
+  bigtable::SqlStatement statement("SELECT * FROM the-table");
+
+  // Client::AsyncPrepareQuery destroys its stack-local OptionsSpan before
+  // returning pq_future.
+  future<StatusOr<bigtable::PreparedQuery>> pq_future =
+      client.AsyncPrepareQuery(instance, statement);
+  initial_promise.set_value(initial_pq_response);
+  StatusOr<bigtable::PreparedQuery> prepared_query = pq_future.get();
+  ASSERT_STATUS_OK(prepared_query);
+
+  // Fire background refresh timer (~9s after PrepareQuery in production).
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  ASSERT_STATUS_OK(prepared_query->response());
+  EXPECT_EQ(prepared_query->response()->prepared_query(),
+            "client-pq-timer-refresh");
+
+  // Fail next background refresh and verify BoundQuery::response() refreshes.
+  bigtable::BoundQuery bound_query = prepared_query->BindParameters({});
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  StatusOr<v2::PrepareQueryResponse> bq_resp = bound_query.response();
+  ASSERT_STATUS_OK(bq_resp);
+  EXPECT_EQ(bq_resp->prepared_query(), "client-pq-response-refresh");
+
+  fake_cq_impl->SimulateCompletion(false);
+}
+
+TEST_F(DataConnectionTest, PrepareQueryRefreshFailsOnInvalidMetadata) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  char constexpr kValidMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kValidMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(10));
+
+  v2::PrepareQueryResponse empty_columns_response;
+  empty_columns_response.set_prepared_query("test-pq-id-empty-cols");
+
+  v2::PrepareQueryResponse empty_type_response;
+  empty_type_response.set_prepared_query("test-pq-id-empty-type");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        proto_schema {
+          columns {
+            name: "invalid"
+            type {}
+          }
+        }
+      )pb",
+      empty_type_response.mutable_metadata()));
+
+  EXPECT_CALL(*mock, PrepareQuery)
+      .WillOnce([&](grpc::ClientContext&, Options const&,
+                    v2::PrepareQueryRequest const&,
+                    bigtable_internal::OperationContext&) {
+        return initial_pq_response;
+      });
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_columns_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_columns_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_type_response));
+          });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+
+  StatusOr<bigtable::PreparedQuery> prepared_query = [&] {
+    internal::OptionsSpan span(CallOptions());
+    return conn->PrepareQuery(params);
+  }();
+  ASSERT_STATUS_OK(prepared_query);
+
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  EXPECT_THAT(prepared_query->response(),
+              StatusIs(StatusCode::kInternal,
+                       "ResultSetMetadata columns cannot be empty"));
+  EXPECT_THAT(prepared_query->response(),
+              StatusIs(StatusCode::kInternal, "Column type cannot be empty"));
+}
+
+TEST_F(DataConnectionTest, AsyncPrepareQueryRefreshFailsOnInvalidMetadata) {
+  auto mock = std::make_shared<MockBigtableStub>();
+  auto fake_cq_impl = std::make_shared<FakeCompletionQueueImpl>();
+  auto mock_bg = std::make_unique<MockBackgroundThreads>();
+  EXPECT_CALL(*mock_bg, cq).WillRepeatedly([&]() {
+    return CompletionQueue{fake_cq_impl};
+  });
+
+  char constexpr kValidMetadataText[] = R"pb(
+    proto_schema {
+      columns {
+        name: "row_key"
+        type { string_type {} }
+      }
+    }
+  )pb";
+  v2::PrepareQueryResponse initial_pq_response;
+  initial_pq_response.set_prepared_query("test-pq-id-initial");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      kValidMetadataText, initial_pq_response.mutable_metadata()));
+  *initial_pq_response.mutable_valid_until() = internal::ToProtoTimestamp(
+      std::chrono::system_clock::now() + std::chrono::seconds(10));
+
+  v2::PrepareQueryResponse empty_columns_response;
+  empty_columns_response.set_prepared_query("test-pq-id-empty-cols");
+
+  v2::PrepareQueryResponse empty_type_response;
+  empty_type_response.set_prepared_query("test-pq-id-empty-type");
+  ASSERT_TRUE(google::protobuf::TextFormat::ParseFromString(
+      R"pb(
+        proto_schema {
+          columns {
+            name: "invalid"
+            type {}
+          }
+        }
+      )pb",
+      empty_type_response.mutable_metadata()));
+
+  EXPECT_CALL(*mock, AsyncPrepareQuery)
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(initial_pq_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_columns_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_columns_response));
+          })
+      .WillOnce(
+          [&](CompletionQueue const&,
+              std::shared_ptr<grpc::ClientContext> const&,
+              google::cloud::internal::ImmutableOptions const&,
+              v2::PrepareQueryRequest const&,
+              std::shared_ptr<bigtable_internal::OperationContext> const&) {
+            return make_ready_future(make_status_or(empty_type_response));
+          });
+
+  std::shared_ptr<bigtable::DataConnection> conn =
+      TestConnection(std::move(mock_bg), std::move(mock),
+                     std::make_unique<SimpleOperationContextFactory>());
+  bigtable::PrepareQueryParams params{
+      bigtable::InstanceResource(google::cloud::Project("the-project"),
+                                 "the-instance"),
+      bigtable::SqlStatement("SELECT * FROM the-table")};
+
+  StatusOr<bigtable::PreparedQuery> prepared_query = [&] {
+    internal::OptionsSpan span(CallOptions());
+    return conn->AsyncPrepareQuery(params).get();
+  }();
+  ASSERT_STATUS_OK(prepared_query);
+
+  ASSERT_EQ(fake_cq_impl->size(), 1);
+  fake_cq_impl->SimulateCompletion(true);
+  EXPECT_THAT(prepared_query->response(),
+              StatusIs(StatusCode::kInternal,
+                       "ResultSetMetadata columns cannot be empty"));
+  EXPECT_THAT(prepared_query->response(),
+              StatusIs(StatusCode::kInternal, "Column type cannot be empty"));
 }
 
 }  // namespace

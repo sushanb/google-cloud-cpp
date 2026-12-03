@@ -29,6 +29,7 @@
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
 #include <opentelemetry/metrics/sync_instruments.h>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -115,7 +116,7 @@ class OperationLatency : public TableSchemaMetric {
   TableDataLabels data_labels_;
   opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
       operation_latencies_;
-  OperationContext::Clock::time_point operation_start_;
+  std::optional<OperationContext::Clock::time_point> operation_start_;
 };
 
 class AttemptLatency : public TableSchemaMetric {
@@ -214,7 +215,7 @@ class FirstResponseLatency : public TableSchemaMetric {
   TableDataLabels data_labels_;
   opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
       first_response_latencies_;
-  OperationContext::Clock::time_point operation_start_;
+  std::optional<OperationContext::Clock::time_point> operation_start_;
   std::optional<LatencyDuration> first_response_latency_;
 };
 
@@ -263,7 +264,7 @@ class ApplicationBlockingLatency : public TableSchemaMetric {
   TableDataLabels data_labels_;
   opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
       application_blocking_latencies_;
-  OperationContext::Clock::time_point element_delivery_time_;
+  std::optional<OperationContext::Clock::time_point> element_delivery_time_;
   std::vector<LatencyDuration> pending_latencies_;
 };
 
@@ -273,11 +274,9 @@ class ConnectivityErrorCount : public TableSchemaMetric {
       std::string const& instrumentation_scope,
       opentelemetry::nostd::shared_ptr<
           opentelemetry::metrics::MeterProvider> const& provider);
-  void PostCall(opentelemetry::context::Context const&,
+  void PostCall(opentelemetry::context::Context const& context,
                 grpc::ClientContext const& client_context,
                 PostCallParams const& p) override;
-  void OnDone(opentelemetry::context::Context const& context,
-              OnDoneParams const&) override;
   std::unique_ptr<TableSchemaMetric> clone(
       TableResourceLabels const& resource_labels,
       TableDataLabels const& data_labels) const override;
@@ -285,7 +284,6 @@ class ConnectivityErrorCount : public TableSchemaMetric {
  private:
   TableResourceLabels resource_labels_;
   TableDataLabels data_labels_;
-  std::uint64_t num_errors_ = 0;
   opentelemetry::nostd::shared_ptr<
       opentelemetry::metrics::Counter<std::uint64_t>>
       connectivity_error_count_;
