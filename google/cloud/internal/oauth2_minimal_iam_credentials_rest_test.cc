@@ -55,6 +55,7 @@ class MockCredentials : public google::cloud::oauth2_internal::Credentials {
  public:
   MOCK_METHOD(StatusOr<AccessToken>, GetToken,
               (std::chrono::system_clock::time_point), (override));
+  MOCK_METHOD(StatusOr<std::string>, universe_domain, (), (const, override));
   MOCK_METHOD(StatusOr<std::string>, universe_domain, (Options const&),
               (const, override));
 };
@@ -253,7 +254,7 @@ TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenSuccess) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([lifetime](auto tp) {
     return AccessToken{"test-token", tp + lifetime};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   auto stub =
@@ -305,7 +306,7 @@ TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenWithUniverseDomain) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([](auto tp) {
     return AccessToken{"test-token", tp};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce([&](Options const&) -> StatusOr<std::string> {
         return universe_domain;
       });
@@ -321,6 +322,8 @@ TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenWithUniverseDomain) {
 
 TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenCredentialFailure) {
   auto mock_credentials = std::make_shared<MockCredentials>();
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
+      .WillOnce(Return(StatusOr<std::string>{"googleapis.com"}));
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([] {
     return Status(StatusCode::kPermissionDenied, "Permission Denied");
   });
@@ -329,14 +332,37 @@ TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenCredentialFailure) {
   auto stub = MinimalIamCredentialsRestStub(
       std::move(mock_credentials), {}, mock_client_factory.AsStdFunction());
   GenerateAccessTokenRequest request;
-  auto access_token = stub.GenerateAccessToken(request);
+  StatusOr<AccessToken> access_token = stub.GenerateAccessToken(request);
   EXPECT_THAT(access_token, StatusIs(StatusCode::kPermissionDenied));
+}
+
+TEST(MinimalIamCredentialsRestTest, GenerateAccessTokenUniverseDomainFailure) {
+  struct TestOption {
+    using Type = std::string;
+  };
+  auto mock_credentials = std::make_shared<MockCredentials>();
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
+      .WillOnce([](Options const& options) -> StatusOr<std::string> {
+        EXPECT_THAT(options.get<TestOption>(), Eq("forwarded"));
+        return Status(StatusCode::kUnavailable, "MDS unavailable");
+      });
+  EXPECT_CALL(*mock_credentials, GetToken).Times(0);
+  MockHttpClientFactory mock_client_factory;
+  EXPECT_CALL(mock_client_factory, Call).Times(0);
+  auto stub = MinimalIamCredentialsRestStub(
+      std::move(mock_credentials), Options{}.set<TestOption>("forwarded"),
+      mock_client_factory.AsStdFunction());
+  GenerateAccessTokenRequest request;
+  request.service_account = "foo@somewhere.com";
+  StatusOr<AccessToken> access_token = stub.GenerateAccessToken(request);
+  EXPECT_THAT(access_token,
+              StatusIs(StatusCode::kUnavailable, HasSubstr("MDS unavailable")));
 }
 
 TEST(MinimalIamCredentialsRestTest, GetUniverseDomainFromCredentials) {
   auto constexpr kExpectedUniverseDomain = "my-ud.net";
   auto mock_credentials = std::make_shared<MockCredentials>();
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce([&](Options const&) -> StatusOr<std::string> {
         return std::string{kExpectedUniverseDomain};
       });
@@ -351,7 +377,7 @@ TEST(MinimalIamCredentialsRestTest, AllowedLocationsAuthorizationFailure) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([] {
     return Status(StatusCode::kPermissionDenied, "Permission Denied");
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   MockHttpClientFactory mock_client_factory;
@@ -362,6 +388,70 @@ TEST(MinimalIamCredentialsRestTest, AllowedLocationsAuthorizationFailure) {
   request.service_account_email = "foo@somewhere.com";
   auto access_token = stub.AllowedLocations(request);
   EXPECT_THAT(access_token, StatusIs(StatusCode::kPermissionDenied));
+}
+
+TEST(MinimalIamCredentialsRestTest,
+     ServiceAccountAllowedLocationsUniverseDomainFailure) {
+  struct TestOption {
+    using Type = std::string;
+  };
+  auto mock_credentials = std::make_shared<MockCredentials>();
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
+      .WillOnce([](Options const& options) -> StatusOr<std::string> {
+        EXPECT_THAT(options.get<TestOption>(), Eq("forwarded"));
+        return Status(StatusCode::kUnavailable, "MDS unavailable");
+      });
+  EXPECT_CALL(*mock_credentials, GetToken).Times(0);
+  MockHttpClientFactory mock_client_factory;
+  EXPECT_CALL(mock_client_factory, Call).Times(0);
+  auto stub = MinimalIamCredentialsRestStub(
+      std::move(mock_credentials), Options{}.set<TestOption>("forwarded"),
+      mock_client_factory.AsStdFunction());
+  ServiceAccountAllowedLocationsRequest request;
+  request.service_account_email = "foo@somewhere.com";
+  StatusOr<AllowedLocationsResponse> allowed_locations =
+      stub.AllowedLocations(request);
+  EXPECT_THAT(allowed_locations,
+              StatusIs(StatusCode::kUnavailable, HasSubstr("MDS unavailable")));
+}
+
+TEST(MinimalIamCredentialsRestTest,
+     WorkloadIdentityAllowedLocationsUniverseDomainFailure) {
+  auto mock_credentials = std::make_shared<MockCredentials>();
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
+      .WillOnce(Return(Status(StatusCode::kUnavailable, "MDS unavailable")));
+  EXPECT_CALL(*mock_credentials, GetToken).Times(0);
+  MockHttpClientFactory mock_client_factory;
+  EXPECT_CALL(mock_client_factory, Call).Times(0);
+  auto stub =
+      MinimalIamCredentialsRestStub(std::move(mock_credentials), Options{},
+                                    mock_client_factory.AsStdFunction());
+  WorkloadIdentityAllowedLocationsRequest request;
+  request.project_id = "my-project";
+  request.pool_id = "my-pool";
+  StatusOr<AllowedLocationsResponse> allowed_locations =
+      stub.AllowedLocations(request);
+  EXPECT_THAT(allowed_locations,
+              StatusIs(StatusCode::kUnavailable, HasSubstr("MDS unavailable")));
+}
+
+TEST(MinimalIamCredentialsRestTest,
+     WorkforceIdentityAllowedLocationsUniverseDomainFailure) {
+  auto mock_credentials = std::make_shared<MockCredentials>();
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
+      .WillOnce(Return(Status(StatusCode::kUnavailable, "MDS unavailable")));
+  EXPECT_CALL(*mock_credentials, GetToken).Times(0);
+  MockHttpClientFactory mock_client_factory;
+  EXPECT_CALL(mock_client_factory, Call).Times(0);
+  auto stub =
+      MinimalIamCredentialsRestStub(std::move(mock_credentials), Options{},
+                                    mock_client_factory.AsStdFunction());
+  WorkforceIdentityAllowedLocationsRequest request;
+  request.pool_id = "my-pool";
+  StatusOr<AllowedLocationsResponse> allowed_locations =
+      stub.AllowedLocations(request);
+  EXPECT_THAT(allowed_locations,
+              StatusIs(StatusCode::kUnavailable, HasSubstr("MDS unavailable")));
 }
 
 // TODO(#16177): Update these tests to compile with MSVC.
@@ -396,7 +486,7 @@ TEST(MinimalIamCredentialsRestTest, AllowedLocationsMalformedResponseFailure) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([lifetime](auto tp) {
     return AccessToken{"test-token", tp + lifetime};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   auto stub =
@@ -449,7 +539,7 @@ TEST(MinimalIamCredentialsRestTest, ServiceAccountAllowedLocations) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([lifetime](auto tp) {
     return AccessToken{"test-token", tp + lifetime};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   auto stub =
@@ -499,7 +589,7 @@ TEST(MinimalIamCredentialsRestTest, WorkloadIdentityAllowedLocations) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([lifetime](auto tp) {
     return AccessToken{"test-token", tp + lifetime};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   auto stub =
@@ -548,7 +638,7 @@ TEST(MinimalIamCredentialsRestTest, WorkforceIdentityAllowedLocations) {
   EXPECT_CALL(*mock_credentials, GetToken).WillOnce([lifetime](auto tp) {
     return AccessToken{"test-token", tp + lifetime};
   });
-  EXPECT_CALL(*mock_credentials, universe_domain)
+  EXPECT_CALL(*mock_credentials, universe_domain(_))
       .WillOnce(::testing::Return(StatusOr<std::string>{"googleapis.com"}));
 
   auto stub =
