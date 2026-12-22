@@ -17,17 +17,23 @@
 #include "google/cloud/storage/internal/grpc/channel_telemetry.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/common_options.h"
+#include "google/cloud/credentials.h"
 #include "google/cloud/grpc_options.h"
+#include "google/cloud/internal/credentials_impl.h"
 #include "google/cloud/internal/detect_gcp.h"
 #include "google/cloud/internal/getenv.h"
 #include "google/cloud/internal/populate_common_options.h"
 #include "google/cloud/internal/service_endpoint.h"
 #include "google/cloud/internal/unified_grpc_credentials.h"
+#include "google/cloud/opentelemetry_options.h"
+#include "google/cloud/status_or.h"
 #include "google/cloud/universe_domain_options.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include <grpcpp/grpcpp.h>
 #include <algorithm>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -64,6 +70,135 @@ int DefaultGrpcNumChannels(std::string const& endpoint) {
   return (std::max)(kMinimumChannels, static_cast<int>(count));
 }
 
+// Classifies the configured credentials the way
+// `google::cloud::internal::CreateAuthenticationStrategy()` in
+// `google/cloud/internal/unified_grpc_credentials.cc` handles them for
+// DirectPath ALTS:
+// - `kOpaqueGrpc`: `GrpcCredentialOption` without `UnifiedCredentialsOption`,
+//   opaque here and kept on existing behavior.
+// - `kGoogleDefault`: builds ALTS-capable channel credentials unless
+//   `GrpcGoogleDefaultTlsOnlyOption` is set.
+// - `kComputeEngine`: builds ALTS-capable channel credentials only when
+//   `GrpcComputeEngineUseGoogleDefaultOption` is set.
+// - `kOther`: TLS-only, null, or error credentials.
+enum class CredentialsKind {
+  kOpaqueGrpc,
+  kGoogleDefault,
+  kComputeEngine,
+  kOther,
+};
+
+CredentialsKind ClassifyCredentials(Options const& options) {
+  if (!options.has<UnifiedCredentialsOption>()) {
+    return CredentialsKind::kOpaqueGrpc;
+  }
+  std::shared_ptr<Credentials> const& credentials =
+      options.get<UnifiedCredentialsOption>();
+  if (!credentials) return CredentialsKind::kOther;
+
+  struct Visitor : public google::cloud::internal::CredentialsVisitor {
+    CredentialsKind kind = CredentialsKind::kOther;
+    void visit(
+        google::cloud::internal::ErrorCredentialsConfig const&) override {}
+    void visit(
+        google::cloud::internal::InsecureCredentialsConfig const&) override {}
+    void visit(google::cloud::internal::GoogleDefaultCredentialsConfig const&)
+        override {
+      kind = CredentialsKind::kGoogleDefault;
+    }
+    void visit(google::cloud::internal::AccessTokenConfig const&) override {}
+    void visit(google::cloud::internal::ImpersonateServiceAccountConfig const&)
+        override {}
+    void visit(google::cloud::internal::ServiceAccountConfig const&) override {}
+    void visit(google::cloud::internal::ExternalAccountConfig const&) override {
+    }
+    void visit(google::cloud::internal::ApiKeyConfig const&) override {}
+    void visit(google::cloud::internal::ComputeEngineCredentialsConfig const&)
+        override {
+      kind = CredentialsKind::kComputeEngine;
+    }
+    void visit(google::cloud::internal::AuthorizedUserConfig const&) override {}
+    void visit(
+        google::cloud::internal::GDCHServiceAccountConfig const&) override {}
+  } visitor;
+  google::cloud::internal::CredentialsVisitor::dispatch(*credentials, visitor);
+  return visitor.kind;
+}
+
+// Regular DirectPath (`google-c2p:///storage.googleapis.com`) relies on ALTS.
+// With TLS-only channel credentials, handshakes to DirectPath backends fail and
+// gRPC falls back to the front-end cluster over the single `google-c2p`
+// channel. `kComputeEngine` keeps the CloudPath default because
+// `DefaultOptionsGrpc()` sets `GrpcComputeEngineUseGoogleDefaultOption` only
+// for an endpoint the application configured.
+bool MaySupportDirectPathAlts(Options const& options) {
+  CredentialsKind const kind = ClassifyCredentials(options);
+  return kind == CredentialsKind::kOpaqueGrpc ||
+         kind == CredentialsKind::kGoogleDefault;
+}
+
+bool ShouldDefaultToDirectPath(
+    Options const& options,
+    std::shared_ptr<internal::GcpDetector> const& gcp_detector) {
+  return MaySupportDirectPathAlts(options) &&
+         (gcp_detector->IsGoogleCloudBios() ||
+          gcp_detector->IsGoogleCloudServerless());
+}
+
+bool UsesComputeEngineCredentials(Options const& options) {
+  return ClassifyCredentials(options) == CredentialsKind::kComputeEngine;
+}
+
+// Applies `storage::internal::DefaultOptions()`, which also sets
+// `IamEndpointOption` for REST: the default URL, or the address of the REST
+// emulator. The gRPC channel for IAM Credentials computes its own default
+// endpoint, and the address of the REST emulator is not a gRPC endpoint, so
+// the result has that option only if the application set it.
+Options DefaultOptionsWithApplicationIamEndpoint(Options options) {
+  std::optional<std::string> iam_endpoint;
+  if (options.has<storage::IamEndpointOption>()) {
+    iam_endpoint = options.get<storage::IamEndpointOption>();
+  }
+  options = storage::internal::DefaultOptions(std::move(options));
+  if (iam_endpoint.has_value()) {
+    options.set<storage::IamEndpointOption>(*std::move(iam_endpoint));
+  } else {
+    options.unset<storage::IamEndpointOption>();
+  }
+  return options;
+}
+
+bool IsGoogleDefaultUniverse(Options const& options) {
+  StatusOr<std::string> const configured_ud =
+      google::cloud::internal::ResolveConfiguredUniverseDomain(options);
+  return configured_ud.ok() &&
+         google::cloud::internal::IsGoogleDefaultUniverseDomain(*configured_ud);
+}
+
+// Unless the application configured an endpoint or a non-default universe
+// domain, default to direct connectivity: the Interconnect target when that
+// feature is enabled and supported (which uses TLS), otherwise the standard
+// target when running in GCP and the configured credentials may support ALTS.
+void ApplyDefaultDirectConnectivity(
+    Options& options,
+    std::shared_ptr<internal::GcpDetector> const& gcp_detector,
+    bool direct_path_interconnect) {
+  if (options.has<EndpointOption>() || !IsGoogleDefaultUniverse(options)) {
+    return;
+  }
+  if (direct_path_interconnect) {
+    options.set<EndpointOption>(absl::StrCat(
+        "google-c2p:///", kDirectPathInterconnectHost, "?force-xds"));
+    return;
+  }
+  if (ShouldDefaultToDirectPath(options, gcp_detector)) {
+    options.set<EndpointOption>("google-c2p:///storage.googleapis.com");
+    if (!options.has<AuthorityOption>()) {
+      options.set<AuthorityOption>("storage.googleapis.com");
+    }
+  }
+}
+
 }  // namespace
 
 Options DefaultOptionsGrpc(
@@ -83,13 +218,23 @@ Options DefaultOptionsGrpc(
   options = google::cloud::internal::MergeOptions(
       std::move(options), Options{}.set<storage::UploadBufferSizeOption>(
                               kDefaultGrpcUploadBufferSize));
-  options =
-      storage::internal::DefaultOptionsWithCredentials(std::move(options));
+  // `DefaultOptions()` sets no credentials. Use Application Default
+  // Credentials unless `UnifiedCredentialsOption` or `GrpcCredentialOption` is
+  // set, so the REST emulator endpoint does not change gRPC credentials and
+  // `GrpcCredentialOption` is honored. As in `DefaultOptionsWithCredentials()`,
+  // capture the auth options before `DefaultOptions()` adds the
+  // `CLOUD_STORAGE_ENABLE_TRACING` components, and then propagate
+  // `OpenTelemetryTracingOption` from `DefaultOptions()`.
+  Options auth_options = google::cloud::internal::MakeAuthOptions(options);
+  options = DefaultOptionsWithApplicationIamEndpoint(std::move(options));
   if (!options.has<UnifiedCredentialsOption>() &&
       !options.has<GrpcCredentialOption>()) {
+    if (options.has<OpenTelemetryTracingOption>()) {
+      auth_options.set<OpenTelemetryTracingOption>(
+          options.get<OpenTelemetryTracingOption>());
+    }
     options.set<UnifiedCredentialsOption>(
-        google::cloud::MakeGoogleDefaultCredentials(
-            google::cloud::internal::MakeAuthOptions(options)));
+        google::cloud::MakeGoogleDefaultCredentials(std::move(auth_options)));
   }
 
   auto const preserve_creds =
@@ -145,19 +290,8 @@ Options DefaultOptionsGrpc(
       grpc_supports_force_xds &&
       options.get<storage_experimental::DirectPathXdsOverInterconnectOption>();
 
-  // Unless the application configured an endpoint or universe domain, default
-  // to direct connectivity: the Interconnect target when that feature is
-  // enabled and supported, otherwise the standard target when running in GCP.
-  if (!options.has<EndpointOption>() &&
-      !options.has<internal::UniverseDomainOption>()) {
-    if (direct_path_interconnect) {
-      options.set<EndpointOption>(absl::StrCat(
-          "google-c2p:///", kDirectPathInterconnectHost, "?force-xds"));
-    } else if (gcp_detector->IsGoogleCloudBios() ||
-               gcp_detector->IsGoogleCloudServerless()) {
-      options.set<EndpointOption>("google-c2p:///storage.googleapis.com");
-    }
-  }
+  ApplyDefaultDirectConnectivity(options, gcp_detector,
+                                 direct_path_interconnect);
 
   // The service identifies DirectPath over Interconnect traffic by the
   // `:authority` of each RPC, which must be the Interconnect host itself,
@@ -175,9 +309,10 @@ Options DefaultOptionsGrpc(
   // `AuthorityOption` explicitly here because `MergeOptions()` below would
   // otherwise default it to `storage.googleapis.com`.
   std::string const& endpoint = options.get<EndpointOption>();
+  TransportType const transport_type = DetectTransportType(endpoint);
   bool const interconnect_endpoint =
       grpc_supports_force_xds &&
-      DetectTransportType(endpoint) == TransportType::kDirectPathInterconnect;
+      transport_type == TransportType::kDirectPathInterconnect;
   std::string_view const target_host = C2pTargetHost(endpoint);
   if (!options.has<AuthorityOption>() && interconnect_endpoint &&
       IsDirectPathInterconnectHost(target_host)) {
@@ -192,6 +327,22 @@ Options DefaultOptionsGrpc(
   // security does not depend on which host is dialed.
   options.set<google::cloud::internal::GrpcGoogleDefaultTlsOnlyOption>(
       interconnect_endpoint);
+
+  // Compute Engine credentials keep the CloudPath default, but an application
+  // may still configure a DirectPath endpoint. With TLS-only channel
+  // credentials a non-Interconnect DirectPath endpoint falls back to the
+  // front-end cluster over its single channel (see
+  // `MaySupportDirectPathAlts()`), so let these credentials negotiate ALTS
+  // there. Keying on `!interconnect_endpoint` matches
+  // `GrpcGoogleDefaultTlsOnlyOption` above when gRPC ignores `force-xds` and
+  // treats the target as regular DirectPath. Limit this to hosts with a Google
+  // Cloud BIOS: anywhere else gRPC's `google-c2p` resolver uses DNS. The
+  // detector is queried last because it is the only condition that reads the
+  // BIOS.
+  options.set<google::cloud::internal::GrpcComputeEngineUseGoogleDefaultOption>(
+      transport_type != TransportType::kCloudPath && !interconnect_endpoint &&
+      UsesComputeEngineCredentials(options) &&
+      gcp_detector->IsGoogleCloudBios());
 
   options = google::cloud::internal::MergeOptions(
       std::move(options),
