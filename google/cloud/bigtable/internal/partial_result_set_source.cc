@@ -46,11 +46,22 @@ PartialResultSetSource::Create(
     std::optional<google::bigtable::v2::ResultSetMetadata> metadata,
     std::shared_ptr<OperationContext> operation_context,
     std::unique_ptr<PartialResultSetReader> reader) {
+  return Create(std::move(metadata), std::move(operation_context),
+                std::move(reader), /*invoke_on_done=*/true);
+}
+
+StatusOr<std::unique_ptr<bigtable::ResultSourceInterface>>
+PartialResultSetSource::Create(
+    std::optional<google::bigtable::v2::ResultSetMetadata> metadata,
+    std::shared_ptr<OperationContext> operation_context,
+    std::unique_ptr<PartialResultSetReader> reader, bool invoke_on_done) {
   std::unique_ptr<PartialResultSetSource> source(new PartialResultSetSource(
-      std::move(metadata), std::move(operation_context), std::move(reader)));
+      std::move(metadata), std::move(operation_context), std::move(reader),
+      invoke_on_done));
 
   // Do an initial read from the stream to determine the fate of the factory.
   auto status = source->ReadFromStream();
+  source->last_status_ = status;
 
   // Any error during parsing will be returned.
   if (!status.ok()) return status;
@@ -61,11 +72,12 @@ PartialResultSetSource::Create(
 PartialResultSetSource::PartialResultSetSource(
     std::optional<google::bigtable::v2::ResultSetMetadata> metadata,
     std::shared_ptr<OperationContext> operation_context,
-    std::unique_ptr<PartialResultSetReader> reader)
+    std::unique_ptr<PartialResultSetReader> reader, bool invoke_on_done)
     : options_(internal::CurrentOptions()),
       reader_(std::move(reader)),
       operation_context_(std::move(operation_context)),
-      metadata_(std::move(metadata)) {
+      metadata_(std::move(metadata)),
+      invoke_on_done_(invoke_on_done) {
   if (metadata_.has_value()) {
     columns_ = std::make_shared<std::vector<std::string>>();
     columns_->reserve(metadata_->proto_schema().columns_size());
@@ -95,7 +107,9 @@ PartialResultSetSource::~PartialResultSetSource() {
     state_ = State::kFinished;
   }
 
-  operation_context_->OnDone(last_status_);
+  if (invoke_on_done_) {
+    operation_context_->OnDone(last_status_);
+  }
 }
 
 StatusOr<bigtable::QueryRow> PartialResultSetSource::NextRow() {
@@ -138,6 +152,10 @@ Status PartialResultSetSource::ReadFromStream() {
   // The resume_token_ member holds the token from the previous
   // PartialResultSet. It's empty on the first call.
   if (reader_->Read(resume_token_, result_set)) {
+    if (result_set.resumption) {
+      read_buffer_.clear();
+      buffered_rows_.clear();
+    }
     return ProcessDataFromStream(result_set.result);
   }
 
@@ -149,7 +167,8 @@ Status PartialResultSetSource::ReadFromStream() {
       return internal::InternalError(
           "Query plan expired during a retry attempt", GCP_ERROR_INFO());
     }
-  } else if (!buffered_rows_.empty() || !read_buffer_.empty()) {
+  } else if (last_status_.ok() &&
+             (!buffered_rows_.empty() || !read_buffer_.empty())) {
     // buffered_rows_ and read_buffer_ are expected to be empty because the last
     // successful read would have had a sentinel resume_token, causing
     // ProcessDataFromStream to commit them.
@@ -215,6 +234,13 @@ Status PartialResultSetSource::BufferProtoRows() {
     auto const& proto_schema = metadata_->proto_schema();
     auto const columns_size = proto_schema.columns_size();
     auto const& proto_values = proto_rows_.values();
+    if (columns_size == 0) {
+      if (proto_values.empty()) return Status{};
+      state_ = State::kFinished;
+      return internal::InternalError(
+          "ResultSetMetadata has no columns, but ProtoRows contains values",
+          GCP_ERROR_INFO());
+    }
 
     if (proto_values.size() % columns_size != 0) {
       state_ = State::kFinished;

@@ -18,13 +18,22 @@
 #include "google/cloud/storage/internal/grpc/default_options.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/storage/testing/constants.h"
+#include "google/cloud/access_token.h"
+#include "google/cloud/grpc_options.h"
+#include "google/cloud/internal/oauth2_credentials.h"
 #include "google/cloud/options.h"
 #include "google/cloud/project.h"
+#include "google/cloud/status_or.h"
 #include "google/cloud/testing_util/scoped_environment.h"
 #include <gmock/gmock.h>
+#include <grpcpp/grpcpp.h>
 #include <nlohmann/json.hpp>
 #include <opentelemetry/sdk/resource/resource.h>
+#include <chrono>
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <utility>
 
 namespace google {
 namespace cloud {
@@ -98,6 +107,36 @@ TEST(MonitoringProject, Credentials) {
   credentials = MakeServiceAccountCredentials(KeyFileWithProject().dump());
   EXPECT_THAT(MonitoringProject(*credentials),
               Optional<Project>(Project("project-id-credentials")));
+
+  nlohmann::json empty_project_key = KeyFileNoProject();
+  empty_project_key["project_id"] = "";
+  credentials = MakeServiceAccountCredentials(empty_project_key.dump());
+  EXPECT_EQ(MonitoringProject(*credentials), std::nullopt);
+
+  // `MakeServiceAccountCredentials` rejects `""` at parse time; exercise the
+  // `OK ""` return path directly (matching `ComputeEngineCredentials` on an
+  // empty metadata-server response).
+  struct StubProjectIdCredentials : oauth2_internal::Credentials {
+    StatusOr<std::string> project;
+    explicit StubProjectIdCredentials(StatusOr<std::string> p)
+        : project(std::move(p)) {}
+    StatusOr<std::string> universe_domain() const override {
+      return std::string{};
+    }
+    StatusOr<std::string> universe_domain(Options const&) const override {
+      return std::string{};
+    }
+    StatusOr<AccessToken> GetToken(
+        std::chrono::system_clock::time_point) override {
+      return AccessToken{};
+    }
+    StatusOr<std::string> project_id() const override { return project; }
+  };
+  EXPECT_EQ(MonitoringProject(StubProjectIdCredentials(std::string{})),
+            std::nullopt);
+  EXPECT_THAT(
+      MonitoringProject(StubProjectIdCredentials(std::string("stub-project"))),
+      Optional<Project>(Project("stub-project")));
 }
 
 TEST(MonitoringProject, Resource) {
@@ -111,6 +150,9 @@ TEST(MonitoringProject, Resource) {
                 {{"cloud.provider", "missing project"}})),
             std::nullopt);
   EXPECT_EQ(MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
+                {{"cloud.provider", "gcp"}})),
+            std::nullopt);
+  EXPECT_EQ(MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
                 {{"cloud.provider", "not-the-right-cloud"},
                  {"cloud.account.id", "test-only"}})),
             std::nullopt);
@@ -118,6 +160,24 @@ TEST(MonitoringProject, Resource) {
       MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
           {{"cloud.provider", "gcp"}, {"cloud.account.id", "test-only"}})),
       Optional<Project>(Project("test-only")));
+  EXPECT_EQ(MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
+                {{"cloud.provider", "gcp"}, {"cloud.account.id", ""}})),
+            std::nullopt);
+  EXPECT_EQ(
+      MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
+          {{"cloud.provider", std::int64_t{1}}, {"cloud.account.id", "p"}})),
+      std::nullopt);
+  EXPECT_EQ(
+      MonitoringProject(opentelemetry::sdk::resource::Resource::Create(
+          {{"cloud.provider", "gcp"}, {"cloud.account.id", std::int64_t{1}}})),
+      std::nullopt);
+
+  // Empty `cloud.account.id` falls through to `ProjectIdOption`.
+  EXPECT_THAT(MonitoringProject(
+                  opentelemetry::sdk::resource::Resource::Create(
+                      {{"cloud.provider", "gcp"}, {"cloud.account.id", ""}}),
+                  Options{}.set<storage::ProjectIdOption>("fallback-project")),
+              Optional<Project>(Project("fallback-project")));
 }
 
 TEST(MonitoringProject, Default) {
@@ -136,6 +196,27 @@ TEST(MonitoringProject, WithExplicitProject) {
       Options{}.set<storage::ProjectIdOption>("test-only-project"));
   EXPECT_THAT(MonitoringProject(storage_options),
               Optional<Project>(Project("test-only-project")));
+}
+
+TEST(MonitoringProject, WithGrpcCredentialOption) {
+  ScopedEnvironment pr("GOOGLE_CLOUD_PROJECT", std::nullopt);
+  ScopedEnvironment testbench(
+      "CLOUD_STORAGE_EXPERIMENTAL_GRPC_TESTBENCH_ENDPOINT", std::nullopt);
+  Options const options_no_project = DefaultOptionsGrpc(
+      Options{}.set<GrpcCredentialOption>(grpc::InsecureChannelCredentials()));
+  EXPECT_EQ(
+      MonitoringProject(opentelemetry::sdk::resource::Resource::Create({}),
+                        options_no_project),
+      std::optional<Project>(std::nullopt));
+
+  Options const options_with_project = DefaultOptionsGrpc(
+      Options{}
+          .set<GrpcCredentialOption>(grpc::InsecureChannelCredentials())
+          .set<storage::ProjectIdOption>("test-only-project"));
+  EXPECT_THAT(
+      MonitoringProject(opentelemetry::sdk::resource::Resource::Create({}),
+                        options_with_project),
+      Optional<Project>(Project("test-only-project")));
 }
 
 }  // namespace
