@@ -18,6 +18,7 @@
 #include "google/cloud/internal/http_payload.h"
 #include "google/cloud/internal/rest_client.h"
 #include "google/cloud/internal/rest_context.h"
+#include "google/cloud/internal/rest_encode_path.h"
 #include "google/cloud/internal/rest_request.h"
 #include "google/cloud/internal/rest_response.h"
 #include "google/cloud/status_or.h"
@@ -113,7 +114,7 @@ Status Get(rest_internal::RestClient& client,
       CreateRestRequest(std::move(path), std::move(query_params));
   auto response = client.Get(rest_context, rest_request);
   if (!response.ok()) return response.status();
-  return Status();
+  return AsStatus(std::move(**response));
 }
 
 template <typename Response, typename Request>
