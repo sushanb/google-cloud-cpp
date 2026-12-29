@@ -18,16 +18,31 @@
 #include "google/cloud/storage/grpc_plugin.h"
 #include "google/cloud/storage/internal/grpc/default_options.h"
 #include "google/cloud/storage/internal/grpc/metrics_histograms.h"
+#include "google/cloud/storage/internal/metrics_constants.h"
+#include "google/cloud/testing_util/scoped_environment.h"
 #include <gmock/gmock.h>
 #include <grpcpp/grpcpp.h>
+#include <opentelemetry/context/context.h>
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
 #include <opentelemetry/metrics/sync_instruments.h>
+#include <opentelemetry/nostd/shared_ptr.h>
+#include <opentelemetry/nostd/unique_ptr.h>
 #include <opentelemetry/sdk/metrics/export/metric_producer.h>
 #include <opentelemetry/sdk/metrics/push_metric_exporter.h>
 #include <opentelemetry/sdk/resource/resource.h>
 #include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace google {
 namespace cloud {
@@ -42,6 +57,7 @@ using ::testing::ElementsAreArray;
 using ::testing::IsEmpty;
 using ::testing::ResultOf;
 using ::testing::Return;
+using ::testing::UnorderedElementsAreArray;
 using ::testing::VariantWith;
 
 class MockPushMetricExporter
@@ -249,6 +265,143 @@ TEST(GrpcMetricsExporter, ValidateGrpcClientAttemptSize) {
       std::this_thread::sleep_for(kExportInterval);
     }
   }
+}
+
+TEST(GrpcMetricsExporter, ValidateStorageClientHistograms) {
+  std::set<std::string_view> const expected_latency(
+      kStorageLatencyHistogramInstruments.begin(),
+      kStorageLatencyHistogramInstruments.end());
+  std::set<std::string_view> const expected_size(
+      kStorageSizeHistogramInstruments.begin(),
+      kStorageSizeHistogramInstruments.end());
+
+  std::mutex mu;
+  std::set<std::string> verified;
+  std::vector<std::string> expected_all;
+  expected_all.reserve(expected_latency.size() + expected_size.size());
+  for (std::string_view name : kStorageLatencyHistogramInstruments) {
+    expected_all.emplace_back(name);
+  }
+  for (std::string_view name : kStorageSizeHistogramInstruments) {
+    expected_all.emplace_back(name);
+  }
+  std::size_t const total_expected = expected_all.size();
+
+  auto mock = std::make_unique<MockPushMetricExporter>();
+  EXPECT_CALL(*mock, Shutdown).WillOnce(Return(true));
+  EXPECT_CALL(*mock, GetAggregationTemporality)
+      .WillRepeatedly(Return(
+          opentelemetry::sdk::metrics::AggregationTemporality::kCumulative));
+  EXPECT_CALL(*mock, Export(MetricDataEmpty()))
+      .WillRepeatedly(
+          Return(opentelemetry::sdk::common::ExportResult::kSuccess));
+  EXPECT_CALL(*mock, Export(MetricDataNotEmpty()))
+      .Times(AtLeast(1))
+      .WillRepeatedly(
+          [&](opentelemetry::sdk::metrics::ResourceMetrics const& data) {
+            std::lock_guard<std::mutex> lk(mu);
+            for (auto const& scope : data.scope_metric_data_) {
+              for (auto const& metric : scope.metric_data_) {
+                auto const& name = metric.instrument_descriptor.name_;
+                if (expected_latency.count(name) != 0) {
+                  EXPECT_THAT(metric.point_data_attr_,
+                              ElementsAre(ExpectedLatencyHistogram()))
+                      << "instrument=" << name;
+                  verified.insert(name);
+                } else if (expected_size.count(name) != 0) {
+                  EXPECT_THAT(metric.point_data_attr_,
+                              ElementsAre(ExpectedSizeHistogram()))
+                      << "instrument=" << name;
+                  verified.insert(name);
+                }
+              }
+            }
+            return opentelemetry::sdk::common::ExportResult::kSuccess;
+          });
+
+  auto provider = MakeGrpcMeterProvider(std::move(mock), TestReaderOptions());
+  auto meter = provider->GetMeter(kStorageMeterName, version_string());
+  std::vector<opentelemetry::nostd::unique_ptr<
+      opentelemetry::metrics::Histogram<double>>>
+      latency_instruments;
+  for (std::string_view name : kStorageLatencyHistogramInstruments) {
+    latency_instruments.push_back(meter->CreateDoubleHistogram(
+        std::string(name), "test-only-description", "s"));
+    latency_instruments.back()->Record(1.0, opentelemetry::context::Context{});
+  }
+  std::vector<opentelemetry::nostd::unique_ptr<
+      opentelemetry::metrics::Histogram<std::uint64_t>>>
+      size_instruments;
+  for (std::string_view name : kStorageSizeHistogramInstruments) {
+    size_instruments.push_back(meter->CreateUInt64Histogram(
+        std::string(name), "test-only-description", "By"));
+    size_instruments.back()->Record(std::uint64_t{1024},
+                                    opentelemetry::context::Context{});
+  }
+  for (int i = 0; i != 50; ++i) {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      if (verified.size() == total_expected) break;
+    }
+    std::this_thread::sleep_for(kExportInterval);
+  }
+  std::lock_guard<std::mutex> lk(mu);
+  EXPECT_THAT(verified, UnorderedElementsAreArray(expected_all));
+}
+
+TEST(GrpcMetricsExporter, UsesEmptyResource) {
+  // Note: `opentelemetry::sdk::resource::Resource::Create()` caches
+  // `OTELResourceDetector().Detect()` once per process, so these `OTEL_*`
+  // variables only exercise env-var leakage when this test runs before any
+  // earlier `Resource::Create()` call. `IsEmpty()` still catches a regression
+  // back to `Resource::Create({})` via `service.name` and `telemetry.sdk.*` in
+  // any execution order.
+  testing_util::ScopedEnvironment const service_name("OTEL_SERVICE_NAME",
+                                                     "should-not-leak");
+  testing_util::ScopedEnvironment const resource_attrs(
+      "OTEL_RESOURCE_ATTRIBUTES", "service.namespace=ns,service.instance.id=1");
+  std::mutex mu;
+  std::condition_variable cv;
+  bool exported = false;
+  auto mock = std::make_unique<MockPushMetricExporter>();
+  EXPECT_CALL(*mock, Shutdown).WillOnce(Return(true));
+  EXPECT_CALL(*mock, GetAggregationTemporality)
+      .WillRepeatedly(Return(
+          opentelemetry::sdk::metrics::AggregationTemporality::kCumulative));
+  EXPECT_CALL(*mock, Export(MetricDataEmpty()))
+      .WillRepeatedly(
+          Return(opentelemetry::sdk::common::ExportResult::kSuccess));
+  EXPECT_CALL(*mock, Export(MetricDataNotEmpty()))
+      .Times(AtLeast(1))
+      .WillRepeatedly(
+          [&](opentelemetry::sdk::metrics::ResourceMetrics const& data) {
+            {
+              std::lock_guard<std::mutex> lk(mu);
+              if (data.resource_ != nullptr) {
+                EXPECT_THAT(data.resource_->GetAttributes(), IsEmpty());
+              } else {
+                ADD_FAILURE() << "expected non-null empty resource";
+              }
+              exported = true;
+            }
+            cv.notify_all();
+            return opentelemetry::sdk::common::ExportResult::kSuccess;
+          });
+
+  {
+    std::shared_ptr<opentelemetry::metrics::MeterProvider> const provider =
+        MakeGrpcMeterProvider(std::move(mock), TestReaderOptions());
+    opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Meter> const
+        meter = provider->GetMeter(kStorageMeterName, version_string());
+    opentelemetry::nostd::unique_ptr<
+        opentelemetry::metrics::Counter<std::uint64_t>> const counter =
+        meter->CreateUInt64Counter(std::string(kOperationsMetric), "",
+                                   "{operation}");
+    counter->Add(std::uint64_t{1}, opentelemetry::context::Context{});
+    std::unique_lock<std::mutex> lk(mu);
+    cv.wait_for(lk, std::chrono::seconds(5), [&] { return exported; });
+  }
+  EXPECT_TRUE(exported);
 }
 
 }  // namespace

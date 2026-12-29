@@ -17,6 +17,9 @@
 #include "google/cloud/storage/idempotency_policy.h"
 #include "google/cloud/storage/internal/base64.h"
 #include "google/cloud/storage/internal/connection_factory.h"
+#include "google/cloud/storage/internal/metrics_connection.h"
+#include "google/cloud/storage/internal/metrics_error_type.h"
+#include "google/cloud/storage/internal/operation_metrics.h"
 #include "google/cloud/storage/options.h"
 #include "google/cloud/internal/curl_handle.h"
 #include "google/cloud/internal/curl_options.h"
@@ -38,12 +41,17 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/str_split.h"
+#include <opentelemetry/context/context.h>
+#include <opentelemetry/context/runtime_context.h>
+#include <chrono>
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -72,6 +80,18 @@ class WrapRestCredentials {
  private:
   std::shared_ptr<oauth2_internal::Credentials> impl_;
 };
+
+void MaybeEmplaceClientMethodSpan(
+    std::optional<google::cloud::internal::OptionsSpan>& span,
+    std::string_view client_method) {
+  auto const& current = google::cloud::internal::CurrentOptions();
+  if (!current.get<storage_internal::SuppressOperationMetricsOption>() &&
+      current.has<storage_internal::StandardOperationMetricsOption>()) {
+    span.emplace(
+        Options(current).set<storage_internal::ClientMethodOverrideOption>(
+            std::string(client_method)));
+  }
+}
 
 }  // namespace
 
@@ -117,6 +137,8 @@ ListBucketsReader Client::ListBucketsErrorImpl(Status status) {
 
 ListBucketsExtendedReader Client::ListBucketsExtendedImpl(
     internal::ListBucketsRequest const& request) {
+  std::optional<google::cloud::internal::OptionsSpan> span;
+  MaybeEmplaceClientMethodSpan(span, "Client::ListBucketsExtended");
   auto& client = connection_;
   return google::cloud::internal::MakePaginationRange<
       ListBucketsExtendedReader>(
@@ -148,6 +170,8 @@ ListObjectsReader Client::ListObjectsImpl(
 
 ListObjectsAndPrefixesReader Client::ListObjectsAndPrefixesImpl(
     internal::ListObjectsRequest const& request) {
+  std::optional<google::cloud::internal::OptionsSpan> span;
+  MaybeEmplaceClientMethodSpan(span, "Client::ListObjectsAndPrefixes");
   return google::cloud::internal::MakePaginationRange<
       ListObjectsAndPrefixesReader>(
       request,
@@ -209,8 +233,34 @@ ObjectReadStream Client::ReadObjectImpl(
 
 ObjectWriteStream Client::WriteObjectImpl(
     internal::ResumableUploadRequest const& request) {
+  auto const& current = google::cloud::internal::CurrentOptions();
+  storage_internal::StandardOperationMetrics upload_metrics;
+  // `Client::WriteObject()` merges `connection_->options()` into
+  // `CurrentOptions()` via `SpanOptions()`, and
+  // `StandardOperationMetricsOption` is only populated when
+  // `EnableOTelMetricsOption` was enabled at client construction. Matching
+  // `MetricsConnection`, only `SuppressOperationMetricsOption` suppresses
+  // recording per call.
+  if (!current.get<storage_internal::SuppressOperationMetricsOption>() &&
+      current.has<storage_internal::StandardOperationMetricsOption>()) {
+    upload_metrics =
+        current.get<storage_internal::StandardOperationMetricsOption>();
+  }
+  std::optional<std::chrono::steady_clock::time_point> start;
+  opentelemetry::context::Context ctx;
+  if (upload_metrics.operation_metrics) {
+    start = std::chrono::steady_clock::now();
+    ctx = opentelemetry::context::RuntimeContext::GetCurrent();
+  }
   auto response = internal::CreateOrResume(*connection_, request);
   if (!response) {
+    if (upload_metrics.operation_metrics) {
+      upload_metrics.operation_metrics->RecordOperation(
+          {"WriteObject", "Client::WriteObject",
+           "google.storage.v2.Storage/WriteObject",
+           storage_internal::ComputeErrorType(response.status())},
+          std::chrono::steady_clock::now() - *start, ctx);
+    }
     ObjectWriteStream error_stream(
         std::make_unique<internal::ObjectWriteStreambuf>(
             std::move(response).status()));
@@ -218,9 +268,17 @@ ObjectWriteStream Client::WriteObjectImpl(
     error_stream.Close();
     return error_stream;
   }
-  auto const& current = google::cloud::internal::CurrentOptions();
   auto const buffer_size = request.GetOption<UploadBufferSize>().value_or(
       current.get<UploadBufferSizeOption>());
+  internal::UploadMetricsConfig metrics_config;
+  if (upload_metrics.operation_metrics || upload_metrics.payload_metrics) {
+    metrics_config = {std::move(upload_metrics.operation_metrics),
+                      std::move(upload_metrics.payload_metrics),
+                      "Client::WriteObject", start};
+  }
+  // Note: `ObjectWriteStreambuf` records operation metrics on finalization
+  // before `ObjectWriteStream::CloseBuf()` calls `ValidateHash()`, matching
+  // `MetricsObjectReadSource`.
   return ObjectWriteStream(std::make_unique<internal::ObjectWriteStreambuf>(
       connection_, request, std::move(response->upload_id),
       response->committed_size, std::move(response->metadata), buffer_size,
@@ -237,8 +295,8 @@ ObjectWriteStream Client::WriteObjectImpl(
         return internal::HashValues{std::move(crc), std::move(md5)};
       }(),
       internal::CreateHashValidator(request),
-      request.GetOption<AutoFinalize>().value_or(
-          AutoFinalizeConfig::kEnabled)));
+      request.GetOption<AutoFinalize>().value_or(AutoFinalizeConfig::kEnabled),
+      std::move(metrics_config)));
 }
 
 bool Client::UseSimpleUpload(std::string const& file_name, std::size_t& size) {
@@ -261,6 +319,8 @@ StatusOr<ObjectMetadata> Client::UploadFileSimple(
   auto payload = connection_->UploadFileSimple(file_name, file_size, request);
   if (!payload) return payload.status();
   request.set_payload(*payload.value());
+  std::optional<google::cloud::internal::OptionsSpan> span;
+  MaybeEmplaceClientMethodSpan(span, "Client::UploadFile");
   return connection_->InsertObjectMedia(request);
 }
 
@@ -353,7 +413,11 @@ StatusOr<ObjectMetadata> Client::UploadStreamResumable(
 
 Status Client::DownloadFileImpl(internal::ReadObjectRangeRequest const& request,
                                 std::string const& file_name) {
-  auto stream = ReadObjectImpl(request);
+  auto stream = [&] {
+    std::optional<google::cloud::internal::OptionsSpan> span;
+    MaybeEmplaceClientMethodSpan(span, "Client::DownloadToFile");
+    return ReadObjectImpl(request);
+  }();
   if (stream.bad()) return stream.status();
   return connection_->DownloadStreamToFile(std::move(stream), file_name,
                                            request);
@@ -364,20 +428,33 @@ std::string Client::SigningEmail(SigningAccount const& signing_account) const {
     return signing_account.value();
   }
 
-  auto credentials = WrapRestCredentials(rest_internal::MapCredentials(
-      *connection_->options().get<UnifiedCredentialsOption>()));
+  // gRPC clients configured with `GrpcCredentialOption` have no
+  // `UnifiedCredentialsOption`. Hold `options` locally because `options()`
+  // returns by value.
+  Options const options = connection_->options();
+  std::shared_ptr<Credentials> const& unified =
+      options.get<UnifiedCredentialsOption>();
+  if (!unified) return {};
+  auto const credentials =
+      WrapRestCredentials(rest_internal::MapCredentials(*unified, options));
   return credentials.AccountEmail();
 }
 
 StatusOr<Client::SignBlobResponseRaw> Client::SignBlobImpl(
     SigningAccount const& signing_account, std::string const& string_to_sign) {
-  auto credentials = WrapRestCredentials(rest_internal::MapCredentials(
-      *connection_->options().get<UnifiedCredentialsOption>()));
-
-  // First try to sign locally.
-  auto signed_blob = credentials.SignBlob(signing_account, string_to_sign);
-  if (signed_blob) {
-    return SignBlobResponseRaw{credentials.KeyId(), *std::move(signed_blob)};
+  // First try to sign locally when `UnifiedCredentialsOption` is present. gRPC
+  // clients using `GrpcCredentialOption` can only sign using the API.
+  Options const options = connection_->options();
+  std::shared_ptr<Credentials> const& unified =
+      options.get<UnifiedCredentialsOption>();
+  if (unified) {
+    auto const credentials =
+        WrapRestCredentials(rest_internal::MapCredentials(*unified, options));
+    StatusOr<std::vector<std::uint8_t>> signed_blob =
+        credentials.SignBlob(signing_account, string_to_sign);
+    if (signed_blob) {
+      return SignBlobResponseRaw{credentials.KeyId(), *std::move(signed_blob)};
+    }
   }
 
   // If signing locally fails that may be because the credentials do not
@@ -405,6 +482,8 @@ StatusOr<Client::SignBlobResponseRaw> Client::SignBlobImpl(
 
 StatusOr<std::string> Client::SignUrlV2(
     internal::V2SignUrlRequest const& request) {
+  Status valid = request.Validate();
+  if (!valid.ok()) return valid;
   SigningAccount const& signing_account = request.signing_account();
   auto signed_blob = SignBlobImpl(signing_account, request.StringToSign());
   if (!signed_blob) return std::move(signed_blob).status();
@@ -473,6 +552,8 @@ StatusOr<PolicyDocumentResult> Client::SignPolicyDocument(
 
 StatusOr<PolicyDocumentV4Result> Client::SignPolicyDocumentV4(
     internal::PolicyDocumentV4Request request) {
+  Status valid = request.Validate();
+  if (!valid.ok()) return valid;
   SigningAccount const& signing_account = request.signing_account();
   auto signing_email = SigningEmail(signing_account);
   request.SetSigningEmail(signing_email);
@@ -579,6 +660,20 @@ std::size_t DefaultConnectionPoolSize() {
   return 4 * nthreads;
 }
 
+template <typename Option>
+void ApplyBoolEnvOption(Options& o, char const* env_var) {
+  if (!o.has<Option>()) {
+    o.set<Option>(false);
+  }
+  std::optional<std::string> const val = GetEnv(env_var);
+  if (!val.has_value()) return;
+  if (*val == "true") {
+    o.set<Option>(true);
+  } else if (*val == "false") {
+    o.set<Option>(false);
+  }
+}
+
 }  // namespace
 
 namespace internal {
@@ -598,11 +693,6 @@ Options ApplyPolicy(Options opts, IdempotencyPolicy const& p) {
   return opts;
 }
 
-Options DefaultOptions(std::shared_ptr<oauth2_internal::Credentials> const&,
-                       Options opts) {
-  return DefaultOptions(std::move(opts));
-}
-
 Options DefaultOptions(Options opts) {
   auto ud = GetEnv("GOOGLE_CLOUD_UNIVERSE_DOMAIN");
   if (ud && !ud->empty()) {
@@ -614,9 +704,6 @@ Options DefaultOptions(Options opts) {
                                  "https://iamcredentials.googleapis.com", opts),
                              "/v1");
   Options o;
-  if (!opts.has<UnifiedCredentialsOption>()) {
-    o.set<UnifiedCredentialsOption>(MakeGoogleDefaultCredentials());
-  }
   // Storage has more stringent requirements w.r.t. self-signed JWTs
   // than most services. Any scope makes the self-signed JWTs unusable with
   // storage, but they remain usable with other services. We need to disable
@@ -686,7 +773,7 @@ Options DefaultOptions(Options opts) {
         std::chrono::milliseconds(500));
   }
   if (!o.has<storage_experimental::MaxReadHedgesOption>()) {
-    o.set<storage_experimental::MaxReadHedgesOption>(2);
+    o.set<storage_experimental::MaxReadHedgesOption>(1);
   }
 
   auto logging = GetEnv("CLOUD_STORAGE_ENABLE_TRACING");
@@ -701,6 +788,11 @@ Options DefaultOptions(Options opts) {
   if (tracing && !tracing->empty()) {
     o.set<OpenTelemetryTracingOption>(true);
   }
+
+  ApplyBoolEnvOption<storage_experimental::EnableOTelMetricsOption>(
+      o, "GCP_STORAGE_CPP_ENABLE_OTEL_METRICS");
+  ApplyBoolEnvOption<storage_experimental::EnableOTelDebugMetricsOption>(
+      o, "GCP_STORAGE_CPP_ENABLE_OTEL_DEBUG_METRICS");
 
   auto project_id = GetEnv("GOOGLE_CLOUD_PROJECT");
   if (project_id.has_value()) {
@@ -752,21 +844,30 @@ Options DefaultOptions(Options opts) {
 }
 
 Options DefaultOptionsWithCredentials(Options opts) {
-  if (opts.has<UnifiedCredentialsOption>()) {
-    auto credentials =
-        rest_internal::MapCredentials(*opts.get<UnifiedCredentialsOption>());
-    return internal::DefaultOptions(std::move(credentials), std::move(opts));
-  }
+  // Capture the auth options before `DefaultOptions()` adds the components in
+  // `CLOUD_STORAGE_ENABLE_TRACING`. Those configure the storage client only:
+  // `http` would log the OAuth token requests, and any value would replace the
+  // `GOOGLE_CLOUD_CPP_ENABLE_TRACING` components used by the credentials.
+  Options auth_options = google::cloud::internal::MakeAuthOptions(opts);
+  opts = internal::DefaultOptions(std::move(opts));
+  if (opts.has<UnifiedCredentialsOption>()) return opts;
   if (GetEmulator().has_value()) {
-    return internal::DefaultOptions(
-        rest_internal::MapCredentials(
-            *google::cloud::MakeInsecureCredentials()),
-        std::move(opts));
+    // The emulator does not support authentication, use insecure (sometimes
+    // called "anonymous") credentials.
+    opts.set<UnifiedCredentialsOption>(
+        google::cloud::MakeInsecureCredentials());
+    return opts;
   }
-  auto credentials = rest_internal::MapCredentials(
-      *google::cloud::MakeGoogleDefaultCredentials(
-          google::cloud::internal::MakeAuthOptions(opts)));
-  return internal::DefaultOptions(std::move(credentials), std::move(opts));
+  // `PopulateAuthOptions()` does not read
+  // `GOOGLE_CLOUD_CPP_OPENTELEMETRY_TRACING`, so propagate the value set by
+  // `DefaultOptions()`.
+  if (opts.has<OpenTelemetryTracingOption>()) {
+    auth_options.set<OpenTelemetryTracingOption>(
+        opts.get<OpenTelemetryTracingOption>());
+  }
+  opts.set<UnifiedCredentialsOption>(
+      google::cloud::MakeGoogleDefaultCredentials(std::move(auth_options)));
+  return opts;
 }
 
 Client ClientImplDetails::CreateWithDecorations(

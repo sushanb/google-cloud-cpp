@@ -20,6 +20,7 @@
 #include "google/cloud/bigtable/internal/metrics.h"
 #include "google/cloud/bigtable/internal/operation_context.h"
 #include "google/cloud/bigtable/version.h"
+#include "google/cloud/internal/builtin_metrics.h"
 #include "google/cloud/options.h"
 #include "google/cloud/status.h"
 #include "google/bigtable/v2/peer_info.pb.h"
@@ -29,6 +30,7 @@
 #include <opentelemetry/metrics/meter.h>
 #include <opentelemetry/metrics/meter_provider.h>
 #include <opentelemetry/metrics/sync_instruments.h>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -113,9 +115,7 @@ class OperationLatency : public TableSchemaMetric {
  private:
   TableResourceLabels resource_labels_;
   TableDataLabels data_labels_;
-  opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
-      operation_latencies_;
-  OperationContext::Clock::time_point operation_start_;
+  google::cloud::internal::OperationLatencyHelper latency_helper_;
 };
 
 class AttemptLatency : public TableSchemaMetric {
@@ -135,9 +135,7 @@ class AttemptLatency : public TableSchemaMetric {
  private:
   TableResourceLabels resource_labels_;
   TableDataLabels data_labels_;
-  opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
-      attempt_latencies_;
-  OperationContext::Clock::time_point attempt_start_;
+  google::cloud::internal::AttemptLatencyHelper latency_helper_;
 };
 
 // Similar to AttemptLatency and also populates the peer info.
@@ -159,9 +157,7 @@ class AttemptLatency2 : public TableSchemaMetric {
   TableResourceLabels resource_labels_;
   TableDataLabels data_labels_;
   PeerInfoLabels peer_info_labels_;
-  opentelemetry::nostd::shared_ptr<opentelemetry::metrics::Histogram<double>>
-      attempt_latencies2_;
-  OperationContext::Clock::time_point attempt_start_;
+  google::cloud::internal::AttemptLatencyHelper latency_helper_;
 };
 
 class RetryCount : public TableSchemaMetric {
@@ -273,11 +269,9 @@ class ConnectivityErrorCount : public TableSchemaMetric {
       std::string const& instrumentation_scope,
       opentelemetry::nostd::shared_ptr<
           opentelemetry::metrics::MeterProvider> const& provider);
-  void PostCall(opentelemetry::context::Context const&,
+  void PostCall(opentelemetry::context::Context const& context,
                 grpc::ClientContext const& client_context,
                 PostCallParams const& p) override;
-  void OnDone(opentelemetry::context::Context const& context,
-              OnDoneParams const&) override;
   std::unique_ptr<TableSchemaMetric> clone(
       TableResourceLabels const& resource_labels,
       TableDataLabels const& data_labels) const override;
@@ -285,7 +279,6 @@ class ConnectivityErrorCount : public TableSchemaMetric {
  private:
   TableResourceLabels resource_labels_;
   TableDataLabels data_labels_;
-  std::uint64_t num_errors_ = 0;
   opentelemetry::nostd::shared_ptr<
       opentelemetry::metrics::Counter<std::uint64_t>>
       connectivity_error_count_;
